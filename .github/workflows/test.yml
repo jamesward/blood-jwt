@@ -27,3 +27,6 @@ jobs:
       - run: blood lint
       # The live tests use the runner's Docker daemon.
       - run: blood test
+        env:
+          # A Docker test that can't reach the daemon fails instead of passing (testcontainers.should_run).
+          TESTCONTAINERS_REQUIRED: "1"
