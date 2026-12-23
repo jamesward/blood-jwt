@@ -1,0 +1,40 @@
+/// The README's examples, so they keep compiling and working.
+namespace jose.readme
+
+test "readme: verifying a token" {
+    provide { std.sys.Host } {
+        let signing = jose.Jwk { kid: "k1", ..jose.parse_jwk(jose.RFC7515_ES256_KEY)? }
+        let token = jose.sign("{\"sub\":\"ada\",\"iss\":\"https://issuer.example\",\"aud\":\"https://mcp.example/mcp\",\"exp\":2000000000}", signing, .ES256, "at+jwt")?
+        let jwks_json = jose.public_jwks([signing])
+        let now_s: i64 = 1_900_000_000
+        let keys = jose.parse_jwks(jwks_json)?
+        let policy = jose.Policy {
+            algs: [.RS256, .ES256],
+            issuer: "https://issuer.example",
+            audience: "https://mcp.example/mcp",
+            typ: "at+jwt",
+        }
+        let verified = jose.verify(token, keys, policy, now_s)?
+        let subject = verified.claims.get("sub")?.as_str()
+        assert subject == .Some("ada")
+    }
+}
+
+test "readme: signing" {
+    provide { std.sys.Host } {
+        let private_jwk_json = jose.RFC7515_ES256_KEY
+        let key = jose.parse_jwk(private_jwk_json)?
+        let token = jose.sign("{\"sub\":\"ada\",\"exp\":2000000000}", key, .ES256, "JWT")?
+        assert jose.verify(token, [key], jose.Policy { algs: [.ES256] }, 1_900_000_000)?.alg == .ES256
+    }
+}
+
+test "readme: a remote key set source refuses a non-https URL" {
+    provide { std.sys.Host } {
+        let source = jose.JwksSource { url: "https://issuer.example/.well-known/jwks.json" }
+        assert source.max_age_s == 3600
+        assert source.min_refresh_s == 60
+        let plain = try { provide { http.tls.Live, http.DnsLookup } { jose.fetch_jwks(jose.JwksSource { url: "http://issuer.example/jwks" })? } }
+        assert plain is .Err(jose.Error.Malformed { .. })
+    }
+}
