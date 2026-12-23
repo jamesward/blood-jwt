@@ -6,6 +6,13 @@ Package {
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
+    test_deps: [
+        Dep {
+            name: "testcontainers",
+            source: .Git { url: "https://github.com/jamesward/blood-testcontainers", branch: "main" },
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler],
+        }
+    ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }

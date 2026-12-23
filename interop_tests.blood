@@ -1,0 +1,123 @@
+/// Interop with panva/jose (the most used JavaScript JOSE library), run in Docker: tokens it
+/// mints verify here, and tokens signed here verify there. Passes without running when no
+/// Docker daemon answers.
+namespace jose.interop
+
+const PANVA_JOSE_VERSION: str = "6.3.1"
+
+priv fn image() -> str { "blood-jwt-panva:${PANVA_JOSE_VERSION}" }
+
+priv fn ensure_image() needs { testcontainers.Engine } fails { testcontainers.Error } {
+    if testcontainers.image_exists(image())? { return }
+    let dockerfile = "FROM node:22-slim\nWORKDIR /app\nRUN echo '{\"type\":\"module\",\"private\":true}' > package.json && npm install --no-audit --no-fund jose@${PANVA_JOSE_VERSION}\n"
+    let _ = testcontainers.build(image(), [testcontainers.File { path: "Dockerfile", text: dockerfile }])?
+}
+
+/// Runs `script` (an ES module) with `args`; answers its exit code and standard output.
+priv fn run(script: str, args: Vec<str>) -> (i64, str, str) needs { testcontainers.Engine, std.sys.Clock, std.sys.Net, std.sys.Process } fails { testcontainers.Error } {
+    let cmd: Vec<str> = ["node", "--input-type=module", "-e", script.clone(), "--"]
+    for a in args { cmd.push(a.clone()) }
+    let spec = testcontainers.Spec { image: image(), cmd, pull: .Never }
+    testcontainers.with_container(spec) { c =>
+        let code = c.wait(120_000)?
+        let logs = c.logs()?
+        (code, logs.stdout.clone(), logs.stderr.clone())
+    }?
+}
+
+const MINT: str = """
+import * as jose from 'jose';
+// Mints one token per algorithm with fresh keys, and prints the public JWK Set and the tokens.
+const algs = ['RS256','RS384','RS512','PS256','PS384','PS512','ES256','ES384','EdDSA'];
+const keys = [], tokens = [];
+for (const alg of algs) {
+  const { publicKey, privateKey } = await jose.generateKeyPair(alg, { crv: alg === 'EdDSA' ? 'Ed25519' : undefined, extractable: true });
+  const jwk = await jose.exportJWK(publicKey);
+  jwk.kid = alg; jwk.alg = alg; jwk.use = 'sig';
+  keys.push(jwk);
+  tokens.push(await new jose.SignJWT({ sub: 'ada', scope: 'mcp:read' }).setProtectedHeader({ alg, kid: alg, typ: 'at+jwt' })
+    .setIssuer('https://issuer.example').setAudience('https://mcp.example/mcp').setIssuedAt(1900000000).setExpirationTime(2000000000).sign(privateKey));
+}
+const secret = new Uint8Array(32).fill(7);
+tokens.push(await new jose.SignJWT({ sub: 'ada' }).setProtectedHeader({ alg: 'HS256', kid: 'HS256' }).setExpirationTime(2000000000).sign(secret));
+console.log(JSON.stringify({ jwks: { keys }, tokens }));
+"""
+
+const CHECK: str = """
+import * as jose from 'jose';
+// Verifies tokens against a JWK Set (both from argv JSON), printing one result per token.
+const { jwks, tokens } = JSON.parse(process.argv[1]);
+const set = jose.createLocalJWKSet(jwks);
+const secret = new Uint8Array(32).fill(7);
+for (const t of tokens) {
+  const { alg } = jose.decodeProtectedHeader(t);
+  try {
+    const key = alg.startsWith('HS') ? secret : set;
+    const { payload } = await jose.jwtVerify(t, key, { algorithms: [alg] });
+    console.log(`$${alg} ok $${payload.sub}`);
+  } catch (e) { console.log(`$${alg} FAIL $${e.code}`); }
+}
+"""
+
+const HS_SECRET: str = "{\"kty\":\"oct\",\"kid\":\"HS256\",\"k\":\"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\"}"
+const P384_KEY: str = "{\"kty\":\"EC\",\"x\":\"SNCLTyQTdXalK5wUqOt1Zu5b3kZMvabh1BGOh8vZT1uslGeiLMH0Hok_ha1Tu9Ch\",\"y\":\"sbgbvSxX6fzWFWCjJYUnEu2klRTYQBRXQ5HNh_VUxgAUfJ04OObS_dCoPkwdG5Cc\",\"crv\":\"P-384\",\"d\":\"pVS82U5nhI8e7DP_SBtropvxMQmD7AI9Cno5tGliWJwR5Itm90Fyng0HGMBrAfhY\"}"
+
+@timeout(ms: 900000)
+test "interop: every token panva/jose mints verifies here" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live } {
+        if !testcontainers.available() { return }
+        ensure_image()?
+        let (code, out, errs) = run(MINT, [])?
+        if code != 0 { let _ = dbg(errs) }
+        assert code == 0
+        let v = std.json.Value.parse(out)?
+        let keys = jose.parse_jwks(v.get("jwks")?.encode())?
+        assert keys.len() == 9
+        let hs = jose.parse_jwk(HS_SECRET)?
+        let tokens = v.get("tokens")?
+        let verified: Vec<str> = []
+        for i in 0..tokens.len() {
+            let t = tokens.at(i)?.as_str() ?? ""
+            let alg = jose.Alg.parse(jose.peek_kid(t)?) ?? return assert false
+            let policy = if alg is .HS256 {
+                jose.Policy { algs: [alg] }
+            } else {
+                jose.Policy { algs: [alg], issuer: "https://issuer.example", audience: "https://mcp.example/mcp", typ: "at+jwt" }
+            }
+            let all: Vec<jose.Jwk> = keys.clone()
+            all.push(hs.clone())
+            let r = jose.verify(t, all, policy, 1_950_000_000)?
+            verified.push("${alg.name()} ${r.claims.get("sub")?.as_str() ?? ""}")
+        }
+        assert verified == ["RS256 ada", "RS384 ada", "RS512 ada", "PS256 ada", "PS384 ada", "PS512 ada", "ES256 ada", "ES384 ada", "EdDSA ada", "HS256 ada"]
+    }
+}
+
+@timeout(ms: 900000)
+test "interop: every token signed here verifies with panva/jose" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live } {
+        if !testcontainers.available() { return }
+        ensure_image()?
+        let rsa = jose.parse_jwk(jose.RFC7520_RSA_KEY)?
+        let cases: Vec<(jose.Jwk, jose.Alg)> = [
+            (jose.Jwk { kid: "PS256", ..rsa.clone() }, .PS256),
+            (jose.Jwk { kid: "PS384", ..rsa.clone() }, .PS384),
+            (jose.Jwk { kid: "PS512", ..rsa.clone() }, .PS512),
+            (jose.Jwk { kid: "ES256", ..jose.parse_jwk(jose.RFC7515_ES256_KEY)? }, .ES256),
+            (jose.Jwk { kid: "ES384", ..jose.parse_jwk(P384_KEY)? }, .ES384),
+            (jose.Jwk { kid: "EdDSA", ..jose.parse_jwk(jose.RFC8037_KEY)? }, .EdDSA),
+            (jose.parse_jwk(HS_SECRET)?, .HS256),
+        ]
+        let tokens: Vec<str> = []
+        let keys: Vec<jose.Jwk> = []
+        for (k, alg) in cases {
+            tokens.push(std.json.encode(jose.sign("{\"sub\":\"ada\",\"exp\":4000000000}", k, alg, "JWT")?))
+            keys.push(k.clone())
+        }
+        let input = "{\"jwks\":${jose.public_jwks(keys)},\"tokens\":[${std.text.join(tokens, ",")}]}"
+        let (code, out, errs) = run(CHECK, [input])?
+        if code != 0 { let _ = dbg(errs) }
+        assert code == 0
+        assert out == "PS256 ok ada\nPS384 ok ada\nPS512 ok ada\nES256 ok ada\nES384 ok ada\nEdDSA ok ada\nHS256 ok ada\n"
+    }
+}

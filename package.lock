@@ -32,6 +32,27 @@ Lock {
       caps: [.Clock]
     }
     LockedDep {
+      name: "tar"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:71cf726d61e932c745d10f281b604e00bf1620ac51d69a9c9e6908c9218c761c"
+      path: "pkg/tar"
+      test_only: true
+    }
+    LockedDep {
+      name: "testcontainers"
+      url: "https://github.com/jamesward/blood-testcontainers"
+      version: "0.1.0"
+      ref: "refs/heads/main"
+      commit: "85f4b0919b5cc28de7a7c1731da28056299d743f"
+      hash: "blake3:e526ebddf7b1ea22b8e9148abfee82f34efab917ec00ac14ecaec3970aa970d1"
+      deps: ["http", "tar"]
+      test_only: true
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
