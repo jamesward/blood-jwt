@@ -65,7 +65,7 @@ const P384_KEY: str = "{\"kty\":\"EC\",\"x\":\"SNCLTyQTdXalK5wUqOt1Zu5b3kZMvabh1
 @timeout(ms: 900000)
 test "interop: every token panva/jose mints verifies here" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live } {
-        if !testcontainers.available() { return }
+        if !testcontainers.should_run()? { return }
         ensure_image()?
         let (code, out, errs) = run(MINT, [])?
         if code != 0 { let _ = dbg(errs) }
@@ -96,7 +96,7 @@ test "interop: every token panva/jose mints verifies here" {
 @timeout(ms: 900000)
 test "interop: every token signed here verifies with panva/jose" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live } {
-        if !testcontainers.available() { return }
+        if !testcontainers.should_run()? { return }
         ensure_image()?
         let rsa = jose.parse_jwk(jose.RFC7520_RSA_KEY)?
         let cases: Vec<(jose.Jwk, jose.Alg)> = [
