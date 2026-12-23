@@ -15,8 +15,5 @@ flake.nix
 flake.lock
 .direnv/
 
-# Agent skills linked from the local toolchain
-.kiro/skills
-
 # IDE
 .idea/

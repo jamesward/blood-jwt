@@ -2,6 +2,10 @@ This is a Blood package (`package.blood` + `.blood` files), package and namespac
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 
+## Skills
+
+Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file records only project facts and exceptions. For the Blood language, follow the `blood` Skill; for design, domain modeling, effects and testing strategy, follow `zen-of-james`. They come from the `skills` MCP server (in `.mcp.json` and `.kiro/settings/mcp.json`), which serves the `blood` Skill at the version of the `toolchain:` pin. Read the relevant ones before working.
+
 ## Layout
 
 - `alg.blood`: `jose.Alg` and `jose.Error`.
@@ -19,3 +23,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 - Every README code example has a matching test.
 - Keep `blood lint` free of findings in this package.
 - `SECURITY-REVIEW.md` holds the adversarial review; re-review after changes to verification, key parsing or signing.
+
+## Maintenance routine
+
+`.factory/MAINTENANCE.md`, run by a scheduled routine.
