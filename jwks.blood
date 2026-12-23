@@ -1,0 +1,131 @@
+/// Remote JWK Sets: fetching an issuer's keys over HTTPS, caching them, and picking up rotated
+/// keys, for verifying tokens with `jose.verify_remote`.
+namespace jose
+
+/// Where a key set comes from, and how it's refreshed.
+pub struct jose.JwksSource {
+    /// The JWK Set URL (`jwks_uri`). Must be `https://` unless `allow_http`.
+    pub url: str
+    /// How long fetched keys are used before they're fetched again.
+    pub max_age_s: u64 = 3600
+    /// The least time between two fetches, so tokens naming unknown `kid`s can't make the
+    /// verifier hammer the issuer.
+    pub min_refresh_s: u64 = 60
+    /// How long one fetch may take.
+    pub timeout_ms: u64 = 10_000
+    /// For tests and local issuers only: allow `http://` URLs and private addresses.
+    pub allow_http: bool = false
+    pub allow_private: bool = false
+}
+
+/// Keys to verify tokens with.
+pub shareable service jose.KeySet {
+    /// The keys to try for a token whose header names `kid` (`""` when it names none).
+    fn keys(kid: str) -> Vec<jose.Jwk> fails { jose.Error };
+}
+
+/// A fixed list of keys.
+pub layer jose.KeySet.Static(keys: Vec<jose.Jwk>): jose.KeySet {
+    fn keys(_kid: str) -> Vec<jose.Jwk> fails { jose.Error } { keys.clone() }
+}
+
+priv struct JwksCache {
+    keys: Vec<jose.Jwk> = []
+    /// When the keys were fetched, and when a fetch was last tried, in `std.sys.Clock` ns.
+    fetched_ns: u64 = 0
+    tried_ns: u64 = 0
+    loaded: bool = false
+}
+
+/// The key set at `source.url`, cached for `max_age_s`. A `kid` it doesn't hold triggers a
+/// refetch (the issuer may have rotated its keys), at most once per `min_refresh_s`. When a
+/// refetch fails, the keys already held stay in use.
+pub layer jose.KeySet.Remote(source: jose.JwksSource): jose.KeySet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let cache: std.sync.Shared<std.sync.Mutex<JwksCache>> = std.sync.Shared.new_mutex<JwksCache>(JwksCache {})
+
+    fn keys(kid: str) -> Vec<jose.Jwk> fails { jose.Error } {
+        let now = std.sys.Clock.now()
+        let (held, loaded, fetched, tried) = std.sync.Shared.with_mutex(cache) { mut c => (c.keys.clone(), c.loaded, c.fetched_ns, c.tried_ns) }
+        let stale = !loaded || now - fetched >= source.max_age_s * 1_000_000_000
+        let unknown = !kid.is_empty() && !jose.holds_kid(held, kid)
+        let may_fetch = !loaded || now - tried >= source.min_refresh_s * 1_000_000_000
+        if !(stale || unknown) || !may_fetch {
+            if !loaded { fail jose.Error.NoKey { detail: "the key set at ${source.url} isn't loaded yet" } }
+            return held
+        }
+        std.sync.Shared.with_mutex(cache) { mut c => c.tried_ns = now }
+        // TLS and name lookup are provided here: they can't be shared across workers.
+        let fetched_keys = provide { http.tls.Live, http.DnsLookup } { try jose.fetch_jwks(source) }
+        match fetched_keys {
+            .Ok(fresh) => {
+                std.sync.Shared.with_mutex(cache) { mut c =>
+                    c.keys = fresh.clone()
+                    c.fetched_ns = now
+                    c.loaded = true
+                }
+                fresh
+            },
+            .Err(e) => {
+                if !loaded { fail e }
+                held
+            },
+        }
+    }
+}
+
+priv fn jose.holds_kid(keys: Vec<jose.Jwk>, kid: str) -> bool {
+    for k in keys {
+        if k.kid == kid { return true }
+    }
+    false
+}
+
+/// Fetches and parses the JWK Set at `source.url`. Redirects aren't followed.
+pub fn jose.fetch_jwks(source: jose.JwksSource) -> Vec<jose.Jwk> needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { jose.Error } {
+    if !source.url.starts_with("https://") && !(source.allow_http && source.url.starts_with("http://")) {
+        fail jose.Error.Malformed { detail: "the JWK Set URL must be https://" }
+    }
+    let t = source.timeout_ms
+    let req = http.ClientRequest.get(source.url).with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
+    let req = (try req.clone().with_header("Accept", "application/json")).ok() ?? req
+    let config = http.StreamConfig {
+        allow_http: source.allow_http,
+        allow_private_ips: source.allow_private,
+        max_body_bytes: .Some(JWKS_MAX_BYTES),
+    }
+    let got = try {
+        let s = http.HttpStream.open(req, config)?
+        defer http.HttpStream.close(move s)
+        let body = s.read_all_bytes()?
+        (s.status(), std.text.from_utf8_lossy(body.view_of()))
+    }
+    let (status, text) = match got {
+        .Ok(r) => r,
+        .Err(e) => fail jose.Error.NoKey { detail: "fetching ${source.url}: ${std.text.show(e)}" },
+    }
+    if status != 200 { fail jose.Error.NoKey { detail: "${source.url} answered ${status}" } }
+    jose.parse_jwks(text)?
+}
+
+/// The `kid` a token's header names, without verifying anything: only for choosing keys.
+pub fn jose.peek_kid(token: str) -> str fails { jose.Error } {
+    let dot = (try token.find(".")).ok() ?? fail jose.Error.Malformed { detail: "a compact JWS has three parts" }
+    let header = jose.unb64(token[0..dot])?
+    let text = std.text.from_utf8_slice(header) catch {
+        std.Malformed { .. } => fail jose.Error.Malformed { detail: "the header isn't UTF-8" },
+    }
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail jose.Error.Malformed { detail: "the header isn't JSON" },
+    }
+    match v.get_view("kid") {
+        .Some(k) => k.as_str() ?? fail jose.Error.Malformed { detail: "kid must be a string" },
+        .None => "",
+    }
+}
+
+/// `jose.verify` with the keys `jose.KeySet` holds for the token's `kid`.
+pub fn jose.verify_remote(token: str, policy: jose.Policy, now: i64) -> jose.Verified needs { jose.KeySet } fails { jose.Error } {
+    if token.len() > policy.max_len { fail jose.Error.Malformed { detail: "the token is longer than ${policy.max_len} bytes" } }
+    let keys = jose.KeySet.keys(jose.peek_kid(token)?)?
+    jose.verify(token, keys, policy, now)?
+}

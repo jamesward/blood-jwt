@@ -1,0 +1,143 @@
+namespace jose
+
+/// What the test JWK Set server answers, and how often it was asked.
+priv struct Served {
+    body: str
+    status: u16 = 200
+    hits: u64 = 0
+}
+
+/// Answers every request on `listener` with the current `Served` body, until cancelled.
+priv fn serve_jwks(listener: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<Served>>) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let r = try std.sys.Net.accept_nonblocking(listener)
+        match move r {
+            .Ok(conn) => {
+                let buf = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv_upto(conn, mut buf, 65536)
+                let (body, status) = std.sync.Shared.with_mutex(state) { mut s =>
+                    s.hits += 1
+                    (s.body.clone(), s.status)
+                }
+                let reply = "HTTP/1.1 ${status} X\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+                let _ = try std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(5)),
+        }
+    }
+}
+
+priv fn hits(state: std.sync.Shared<std.sync.Mutex<Served>>) -> u64 {
+    std.sync.Shared.with_mutex(state) { mut s => s.hits }
+}
+
+priv fn serve(state: std.sync.Shared<std.sync.Mutex<Served>>, body: str, status: u16) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.body = body.clone()
+        s.status = status
+    }
+}
+
+priv fn signed(kid: str, k: str) -> str needs { std.sys.Random } fails { jose.Error } {
+    jose.sign("{\"exp\":2000000000}", jose.Jwk { kid: kid.clone(), ..jose.parse_jwk(k)? }, .EdDSA, "")?
+}
+
+const OTHER_ED25519: str = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"z53EGCUstkvKo2msPHMLV-Zd9A901GoCmjNflaFGutE\",\"d\":\"WMnxINpZt4rcPr9AZHPKEAvsJNbbz6J3yNkKaChutY4\"}"
+
+priv fn published(entries: Vec<(str, str)>) -> str fails { jose.Error } {
+    let keys: Vec<jose.Jwk> = []
+    for (kid, k) in entries { keys.push(jose.Jwk { kid: kid.clone(), ..jose.parse_jwk(k)? }) }
+    jose.public_jwks(keys)
+}
+
+test "jwks: keys are fetched once, refetched for a rotated kid, and rate-limited" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let state = std.sync.Shared.new_mutex<Served>(Served { body: published([("k1", RFC8037_KEY)])? })
+        defer std.sync.Shared.release_mutex<Served>(move state)
+        let url = "http://127.0.0.1:${port}/jwks"
+        let seen = scope {
+            let server = fork { serve_jwks(listener, state) }
+            defer std.tasks.Task.cancel(move server)
+            let policy = jose.Policy { algs: [.EdDSA] }
+            let source = jose.JwksSource { url: url.clone(), allow_http: true, allow_private: true, min_refresh_s: 0 }
+            let r = provide { jose.KeySet.Remote(source) } {
+                try {
+                    let a = jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?.kid
+                    let b = jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?.kid
+                    let after_one = hits(state)
+                    // The issuer rotates to k2: a token naming it makes the set be fetched again.
+                    serve(state, published([("k2", OTHER_ED25519)])?, 200)
+                    let c = jose.verify_remote(signed("k2", OTHER_ED25519)?, policy, 1_900_000_000)?.kid
+                    let after_rotation = hits(state)
+                    // A kid nobody has fetches once more, then still fails.
+                    let unknown = err_of(try jose.verify_remote(signed("k9", OTHER_ED25519)?, policy, 1_900_000_000))
+                    (a, b, after_one, c, after_rotation, unknown)
+                }
+            }
+            r
+        }
+        let (a, b, after_one, c, after_rotation, unknown) = match seen {
+            .Ok(v) => v,
+            .Err(e) => {
+                let _ = dbg(std.text.show(e))
+                return assert false
+            },
+        }
+        assert a == "k1" && b == "k1"
+        assert after_one == 1
+        assert c == "k2"
+        assert after_rotation == 2
+        assert unknown.starts_with("Error.NoKey")
+    }
+}
+
+test "jwks: refreshes are rate-limited, and a failed one keeps the old keys" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let state = std.sync.Shared.new_mutex<Served>(Served { body: published([("k1", RFC8037_KEY)])? })
+        defer std.sync.Shared.release_mutex<Served>(move state)
+        let seen = scope {
+            let server = fork { serve_jwks(listener, state) }
+            defer std.tasks.Task.cancel(move server)
+            let policy = jose.Policy { algs: [.EdDSA] }
+            let limited = jose.JwksSource { url: "http://127.0.0.1:${port}/jwks", allow_http: true, allow_private: true, min_refresh_s: 3600 }
+            let r = provide { jose.KeySet.Remote(limited) } {
+                try {
+                    let _ = jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?
+                    for _ in 0..5 { let _ = try jose.verify_remote(signed("nope", RFC8037_KEY)?, policy, 1_900_000_000) }
+                    hits(state)
+                }
+            }
+            let always = jose.JwksSource { url: "http://127.0.0.1:${port}/jwks", allow_http: true, allow_private: true, min_refresh_s: 0, max_age_s: 0 }
+            let kept = provide { jose.KeySet.Remote(always) } {
+                try {
+                    let _ = jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?
+                    serve(state, "oops", 500)
+                    jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?.kid
+                }
+            }
+            (r, kept)
+        }
+        let (limited_hits, kept) = seen
+        assert limited_hits? == 1
+        assert kept? == "k1"
+    }
+}
+
+test "jwks: a URL must be https unless allowed, and a private address is refused" {
+    provide { std.sys.Host } {
+        let plain = try { provide { http.tls.Live, http.DnsLookup } { jose.fetch_jwks(jose.JwksSource { url: "http://127.0.0.1:1/jwks" })? } }
+        assert err_of(plain).contains("must be https")
+        let private = try { provide { http.tls.Live, http.DnsLookup } { jose.fetch_jwks(jose.JwksSource { url: "http://127.0.0.1:1/jwks", allow_http: true })? } }
+        assert err_of(private).starts_with("Error.NoKey")
+    }
+}
