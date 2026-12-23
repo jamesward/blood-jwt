@@ -1,0 +1,7 @@
+Package {
+    name: "jose"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

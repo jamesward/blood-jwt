@@ -1,0 +1,103 @@
+/// JWS algorithms (RFC 7518 §3, RFC 8037 §3.1) and the library's error type.
+namespace jose
+
+/// A JWS signing algorithm.
+@derive(Copy, Eq, std.Show)
+pub enum jose.Alg {
+    /// HMAC with SHA-2 over a shared secret.
+    HS256
+    HS384
+    HS512
+    /// RSASSA-PKCS1-v1_5 with SHA-2. Verification only: see `jose.sign`.
+    RS256
+    RS384
+    RS512
+    /// RSASSA-PSS with SHA-2, MGF1 and a salt as long as the digest.
+    PS256
+    PS384
+    PS512
+    /// ECDSA on P-256 with SHA-256, and on P-384 with SHA-384.
+    ES256
+    ES384
+    /// Ed25519.
+    EdDSA
+}
+
+/// The algorithm's `alg` name.
+pub fn jose.Alg.name(a: jose.Alg) -> str {
+    match a {
+        .HS256 => "HS256",
+        .HS384 => "HS384",
+        .HS512 => "HS512",
+        .RS256 => "RS256",
+        .RS384 => "RS384",
+        .RS512 => "RS512",
+        .PS256 => "PS256",
+        .PS384 => "PS384",
+        .PS512 => "PS512",
+        .ES256 => "ES256",
+        .ES384 => "ES384",
+        .EdDSA => "EdDSA",
+    }
+}
+
+/// The algorithm named `name` exactly (names are case-sensitive), or `None`. `none` is never
+/// an algorithm here.
+pub fn jose.Alg.parse(name: str) -> Option<jose.Alg> {
+    match name {
+        "HS256" => .Some(.HS256),
+        "HS384" => .Some(.HS384),
+        "HS512" => .Some(.HS512),
+        "RS256" => .Some(.RS256),
+        "RS384" => .Some(.RS384),
+        "RS512" => .Some(.RS512),
+        "PS256" => .Some(.PS256),
+        "PS384" => .Some(.PS384),
+        "PS512" => .Some(.PS512),
+        "ES256" => .Some(.ES256),
+        "ES384" => .Some(.ES384),
+        "EdDSA" => .Some(.EdDSA),
+        _ => .None,
+    }
+}
+
+/// Every algorithm.
+pub fn jose.Alg.all() -> Vec<jose.Alg> {
+    [.HS256, .HS384, .HS512, .RS256, .RS384, .RS512, .PS256, .PS384, .PS512, .ES256, .ES384, .EdDSA]
+}
+
+/// The SHA-2 variant the algorithm hashes with (Ed25519 hashes internally with SHA-512).
+pub fn jose.Alg.hash(a: jose.Alg) -> tls.HashAlg {
+    match a {
+        .HS256 | .RS256 | .PS256 | .ES256 => .Sha256,
+        .HS384 | .RS384 | .PS384 | .ES384 => .Sha384,
+        .HS512 | .RS512 | .PS512 | .EdDSA => .Sha512,
+    }
+}
+
+/// Why a token, key or key set was refused.
+@derive(std.Show)
+pub enum jose.Error {
+    /// Not a well-formed JWS, JWK or JWK Set.
+    Malformed { detail: str }
+    /// The header's `alg` is unknown, or not one the caller allows.
+    AlgorithmRefused { alg: str }
+    /// The header asks for something this library refuses: a `crit` extension, an unencoded
+    /// payload (`b64`), compression (`zip`), or a `typ` the caller didn't ask for.
+    HeaderRefused { detail: str }
+    /// No key fits the token: none with its `kid`, or none usable with its `alg`.
+    NoKey { detail: str }
+    /// The signature doesn't verify.
+    BadSignature
+    /// A key is unusable: the wrong size, not on its curve, or missing a part.
+    BadKey { detail: str }
+    /// The token expired (`exp`), or isn't valid yet (`nbf`, `iat`).
+    Expired
+    NotYetValid
+    /// A claim is missing or doesn't match what the caller requires.
+    ClaimRefused { claim: str, detail: str }
+    /// Something this library can't do (for example, signing with RS256).
+    Unsupported { detail: str }
+}
+
+priv fn jose.malformed(detail: str) -> jose.Error { jose.Error.Malformed { detail: detail.clone() } }

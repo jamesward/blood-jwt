@@ -1,0 +1,311 @@
+/// JSON Web Keys (RFC 7517, RFC 7518 §6, RFC 8037 §2): parsing and checking them, JWK Sets,
+/// publishing public keys, and thumbprints (RFC 7638).
+namespace jose
+
+/// Key material, checked when it was built: an RSA modulus `tls.rsa_key_ok` accepts, an EC point
+/// on its curve, an Ed25519 key of the right size, and private parts that match the public ones.
+pub enum jose.KeyMaterial {
+    /// RSA: big-endian `n` and `e`; for signing, the private exponent and CRT parts too.
+    Rsa { n: Vec<u8>, e: Vec<u8>, private: Option<jose.RsaPrivate> }
+    /// EC on `curve`: fixed-size big-endian `x` and `y`, and the private scalar `d` to sign.
+    Ec { curve: tls.Curve, x: Vec<u8>, y: Vec<u8>, d: Option<Vec<u8>> }
+    /// Ed25519: the public key `x`, and the 32-byte seed `d` to sign.
+    Ed25519 { x: Vec<u8>, d: Option<Vec<u8>> }
+    /// A shared secret (HMAC).
+    Oct { k: Vec<u8> }
+}
+
+/// An RSA private key's parts (RFC 7518 §6.3.2): two primes only.
+pub struct jose.RsaPrivate {
+    pub d: Vec<u8>
+    pub p: Vec<u8>
+    pub q: Vec<u8>
+    pub dp: Vec<u8>
+    pub dq: Vec<u8>
+    pub qi: Vec<u8>
+}
+
+/// A key with its JWK parameters.
+pub struct jose.Jwk {
+    /// `kid`, or `""`.
+    pub kid: str = ""
+    /// `alg`: the only algorithm the key may be used with, when set.
+    pub alg: Option<jose.Alg> = .None
+    /// `use`: `"sig"` for a signing key, `""` when unset.
+    pub usage: str = ""
+    /// `key_ops`, when set.
+    pub ops: Vec<str> = []
+    pub material: jose.KeyMaterial
+}
+
+/// Whether the key holds private material (or is a shared secret).
+pub fn jose.Jwk.is_private(k: jose.Jwk) -> bool {
+    match k.material {
+        .Rsa { private, .. } => private.is_some(),
+        .Ec { d, .. } => d.is_some(),
+        .Ed25519 { d, .. } => d.is_some(),
+        .Oct { .. } => true,
+    }
+}
+
+/// Parses one JWK (JSON text).
+pub fn jose.parse_jwk(text: str) -> jose.Jwk fails { jose.Error } {
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail malformed("the JWK isn't JSON"),
+    }
+    jose.jwk_of(v)?
+}
+
+/// Parses a JWK Set (`{"keys":[...]}`). A key this library doesn't understand, or one that
+/// fails its checks, is left out (RFC 7517 §5); the others are kept.
+pub fn jose.parse_jwks(text: str) -> Vec<jose.Jwk> fails { jose.Error } {
+    if text.len() > JWKS_MAX_BYTES { fail malformed("the JWK Set is larger than ${JWKS_MAX_BYTES} bytes") }
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail malformed("the JWK Set isn't JSON"),
+    }
+    let keys = v.get_view("keys") ?? fail malformed("the JWK Set has no keys")
+    if !keys.is_array() { fail malformed("the JWK Set's keys isn't an array") }
+    let out: Vec<jose.Jwk> = []
+    for i in 0..std.num.min(keys.len(), JWKS_MAX_KEYS) {
+        let k = keys.at_view(i) ?? continue
+        if (try jose.jwk_of(k.to_owned())).ok() is .Some(jwk) { out.push(jwk) }
+    }
+    out
+}
+
+/// The largest JWK Set accepted, in bytes, and the most keys read from one.
+const JWKS_MAX_BYTES: u64 = 1_048_576
+const JWKS_MAX_KEYS: u64 = 100
+
+/// A JWK from a parsed JSON object.
+pub fn jose.jwk_of(v: std.json.Value) -> jose.Jwk fails { jose.Error } {
+    if !v.is_object() { fail malformed("a JWK must be a JSON object") }
+    jose.no_duplicate_members(v, "JWK")?
+    let kty = jose.str_member(v, "kty")?
+    let kid = jose.opt_str(v, "kid")?
+    let alg_name = jose.opt_str(v, "alg")?
+    let alg: Option<jose.Alg> = if alg_name.is_empty() {
+        .None
+    } else {
+        .Some(jose.Alg.parse(alg_name) ?? fail jose.Error.AlgorithmRefused { alg: alg_name.clone() })
+    }
+    let usage = jose.opt_str(v, "use")?
+    let ops: Vec<str> = []
+    if v.get_view("key_ops") is .Some(list) {
+        if !list.is_array() { fail malformed("key_ops must be an array") }
+        for i in 0..list.len() {
+            let op = (list.at_view(i) ?? std.json.Value.Null).as_str() ?? fail malformed("key_ops must hold strings")
+            if ops.contains(op) { fail malformed("key_ops lists ${op} twice") }
+            ops.push(op)
+        }
+    }
+    let material = match kty {
+        "RSA" => jose.rsa_material(v)?,
+        "EC" => jose.ec_material(v)?,
+        "OKP" => jose.okp_material(v)?,
+        "oct" => {
+            let k = jose.b64_member(v, "k")?
+            if k.is_empty() { fail jose.Error.BadKey { detail: "an oct key needs k" } }
+            jose.KeyMaterial.Oct { k }
+        },
+        other => fail jose.Error.BadKey { detail: "unsupported kty ${other}" },
+    }
+    let jwk = jose.Jwk { kid, alg, usage, ops, material }
+    if jwk.alg is .Some(a) && !jose.fits(jwk, a) { fail jose.Error.BadKey { detail: "the key can't be used with its alg ${a.name()}" } }
+    jwk
+}
+
+priv fn jose.rsa_material(v: std.json.Value) -> jose.KeyMaterial fails { jose.Error } {
+    let n = jose.b64_member(v, "n")?
+    let e = jose.b64_member(v, "e")?
+    if !tls.rsa_key_ok(n, e) { fail jose.Error.BadKey { detail: "the RSA key's modulus or exponent is refused (2048 bits at least, odd, no leading zeros)" } }
+    if v.get_view("oth").is_some() { fail jose.Error.BadKey { detail: "multi-prime RSA keys (oth) aren't supported" } }
+    if v.get_view("d").is_none() { return .Rsa { n, e, private: .None } }
+    let private = jose.RsaPrivate {
+        d: jose.b64_member(v, "d")?,
+        p: jose.b64_member(v, "p")?,
+        q: jose.b64_member(v, "q")?,
+        dp: jose.b64_member(v, "dp")?,
+        dq: jose.b64_member(v, "dq")?,
+        qi: jose.b64_member(v, "qi")?,
+    }
+    if !tls.rsa_private_valid(n, e, private.d, private.p, private.q, private.dp, private.dq, private.qi) {
+        fail jose.Error.BadKey { detail: "the RSA private key's parts don't match its public key" }
+    }
+    .Rsa { n, e, private: .Some(private) }
+}
+
+priv fn jose.ec_material(v: std.json.Value) -> jose.KeyMaterial fails { jose.Error } {
+    let curve = match jose.str_member(v, "crv")? {
+        "P-256" => tls.Curve.P256,
+        "P-384" => tls.Curve.P384,
+        other => fail jose.Error.BadKey { detail: "unsupported EC curve ${other}" },
+    }
+    let size = curve.len()
+    let x = jose.b64_member(v, "x")?
+    let y = jose.b64_member(v, "y")?
+    if x.len() != size || y.len() != size { fail jose.Error.BadKey { detail: "the EC key's x and y must be ${size} bytes each" } }
+    let point = jose.ec_point(x, y)
+    if !tls.ec_point_valid(curve, point) { fail jose.Error.BadKey { detail: "the EC key's point isn't on its curve" } }
+    if v.get_view("d").is_none() { return .Ec { curve, x, y, d: .None } }
+    let d = jose.b64_member(v, "d")?
+    if d.len() != size { fail jose.Error.BadKey { detail: "the EC key's d must be ${size} bytes" } }
+    let derived = std.bytes.Bytes.new()
+    match curve {
+        .P256 => {
+            let scalar = jose.fixed32(d)
+            if !tls.p256_scalar_valid(scalar) { fail jose.Error.BadKey { detail: "the EC key's d is out of range" } }
+            tls.p256_public(scalar, mut derived)
+        },
+        .P384 => {
+            let scalar = jose.fixed48(d)
+            if !tls.p384_scalar_valid(scalar) { fail jose.Error.BadKey { detail: "the EC key's d is out of range" } }
+            tls.p384_public(scalar, mut derived)
+        },
+    }
+    if !std.crypto.ct_eq(derived.view_of(), point) { fail jose.Error.BadKey { detail: "the EC key's d doesn't match its x and y" } }
+    .Ec { curve, x, y, d: .Some(d) }
+}
+
+priv fn jose.okp_material(v: std.json.Value) -> jose.KeyMaterial fails { jose.Error } {
+    let crv = jose.str_member(v, "crv")?
+    if crv != "Ed25519" { fail jose.Error.BadKey { detail: "unsupported OKP curve ${crv}" } }
+    let x = jose.b64_member(v, "x")?
+    if x.len() != 32 { fail jose.Error.BadKey { detail: "an Ed25519 key's x must be 32 bytes" } }
+    if v.get_view("d").is_none() { return .Ed25519 { x, d: .None } }
+    let d = jose.b64_member(v, "d")?
+    if d.len() != 32 { fail jose.Error.BadKey { detail: "an Ed25519 key's d must be 32 bytes" } }
+    let public = std.crypto.ed25519_public(jose.fixed32(d))
+    if !std.crypto.ct_eq(public[0..32], x) { fail jose.Error.BadKey { detail: "the Ed25519 key's d doesn't match its x" } }
+    .Ed25519 { x, d: .Some(d) }
+}
+
+/// Whether `k` may be used with algorithm `a`: the right key type, curve and size, and its
+/// `alg`, `use` and `key_ops` (when set) allow it.
+pub fn jose.fits(k: jose.Jwk, a: jose.Alg) -> bool {
+    if k.alg is .Some(only) && only != a { return false }
+    if !k.usage.is_empty() && k.usage != "sig" { return false }
+    if !k.ops.is_empty() && !k.ops.contains("verify") && !k.ops.contains("sign") { return false }
+    match k.material {
+        .Oct { k: secret } => (a is .HS256 | .HS384 | .HS512) && secret.len() >= a.hash().len(),
+        .Rsa { .. } => a is .RS256 | .RS384 | .RS512 | .PS256 | .PS384 | .PS512,
+        .Ec { curve, .. } => (a is .ES256 && curve is .P256) || (a is .ES384 && curve is .P384),
+        .Ed25519 { .. } => a is .EdDSA,
+    }
+}
+
+/// The public JWK of `k` (JSON text), private parts left out. A shared secret has no public
+/// form and fails `BadKey`.
+pub fn jose.public_jwk(k: jose.Jwk) -> str fails { jose.Error } {
+    let parts: Vec<str> = []
+    match k.material {
+        .Rsa { n, e, .. } => {
+            parts.push("\"kty\":\"RSA\"")
+            parts.push("\"n\":${jose.b64_json(n)}")
+            parts.push("\"e\":${jose.b64_json(e)}")
+        },
+        .Ec { curve, x, y, .. } => {
+            parts.push("\"kty\":\"EC\"")
+            parts.push("\"crv\":\"${jose.curve_name(curve)}\"")
+            parts.push("\"x\":${jose.b64_json(x)}")
+            parts.push("\"y\":${jose.b64_json(y)}")
+        },
+        .Ed25519 { x, .. } => {
+            parts.push("\"kty\":\"OKP\"")
+            parts.push("\"crv\":\"Ed25519\"")
+            parts.push("\"x\":${jose.b64_json(x)}")
+        },
+        .Oct { .. } => fail jose.Error.BadKey { detail: "a shared secret has no public key to publish" },
+    }
+    if !k.kid.is_empty() { parts.push("\"kid\":${std.json.encode(k.kid)}") }
+    if k.alg is .Some(a) { parts.push("\"alg\":\"${a.name()}\"") }
+    if !k.usage.is_empty() { parts.push("\"use\":${std.json.encode(k.usage)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// A JWK Set of the public keys of `keys` (JSON text). Shared secrets are left out.
+pub fn jose.public_jwks(keys: Vec<jose.Jwk>) -> str {
+    let items: Vec<str> = []
+    for k in keys {
+        if (try jose.public_jwk(k)).ok() is .Some(j) { items.push(j) }
+    }
+    "{\"keys\":[${std.text.join(items, ",")}]}"
+}
+
+/// The key's JWK SHA-256 thumbprint (RFC 7638), base64url.
+pub fn jose.thumbprint(k: jose.Jwk) -> str {
+    // The required members only, in lexicographic order, without whitespace (§3.2).
+    let canonical = match k.material {
+        .Rsa { n, e, .. } => "{\"e\":${jose.b64_json(e)},\"kty\":\"RSA\",\"n\":${jose.b64_json(n)}}",
+        .Ec { curve, x, y, .. } => "{\"crv\":\"${jose.curve_name(curve)}\",\"kty\":\"EC\",\"x\":${jose.b64_json(x)},\"y\":${jose.b64_json(y)}}",
+        .Ed25519 { x, .. } => "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":${jose.b64_json(x)}}",
+        .Oct { k: secret } => "{\"k\":${jose.b64_json(secret)},\"kty\":\"oct\"}",
+    }
+    jose.b64(std.crypto.sha256(std.bytes.of_str(canonical)))
+}
+
+priv fn jose.curve_name(c: tls.Curve) -> str {
+    match c {
+        .P256 => "P-256",
+        .P384 => "P-384",
+    }
+}
+
+/// The uncompressed SEC 1 encoding `0x04 || x || y`.
+priv fn jose.ec_point(x: [u8], y: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1 + x.len + y.len)
+    out.push_byte(0x04)
+    out.push_bytes(x)
+    out.push_bytes(y)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn jose.fixed32(b: [u8]) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0..std.num.min(b.len, 32) { out[i] = b[i] }
+    out
+}
+
+priv fn jose.fixed48(b: [u8]) -> [u8; 48] {
+    let out = [0u8; 48]
+    for i in 0..std.num.min(b.len, 48) { out[i] = b[i] }
+    out
+}
+
+/// `b` as unpadded base64url.
+pub fn jose.b64(b: [u8]) -> str { std.enc.base64_str(b, .UrlNoPad) }
+
+priv fn jose.b64_json(b: [u8]) -> str { "\"${jose.b64(b)}\"" }
+
+/// Strict unpadded base64url (RFC 7515 §2): no padding, whitespace or other alphabet, and
+/// unused trailing bits zero.
+pub fn jose.unb64(s: str) -> Vec<u8> fails { jose.Error } {
+    std.enc.base64_decode_vec(std.bytes.of_str(s).view_of(), .UrlNoPad) catch {
+        std.Malformed { .. } => fail malformed("not unpadded base64url"),
+    }
+}
+
+priv fn jose.str_member(v: std.json.Value, name: str) -> str fails { jose.Error } {
+    let m = v.get_view(name) ?? fail malformed("${name} is missing")
+    m.as_str() ?? fail malformed("${name} must be a string")
+}
+
+/// A string member, or `""` when absent. Present with another type fails.
+priv fn jose.opt_str(v: std.json.Value, name: str) -> str fails { jose.Error } {
+    let m = v.get_view(name) ?? return ""
+    m.as_str() ?? fail malformed("${name} must be a string")
+}
+
+priv fn jose.b64_member(v: std.json.Value, name: str) -> Vec<u8> fails { jose.Error } {
+    jose.unb64(jose.str_member(v, name)?)?
+}
+
+/// Fails when object `v` has a member name twice: a parser that picks the other copy would
+/// read another key or claim than this one (RFC 7515 §5.2, RFC 8725 §3.1).
+pub fn jose.no_duplicate_members(v: std.json.Value, what: str) fails { jose.Error } {
+    let std.json.Value.Object { keys, .. } = v else { return }
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        if !seen.insert(keys.get(i).clone()) { fail malformed("the ${what} has ${keys.get(i)} twice") }
+    }
+}

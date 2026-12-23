@@ -1,0 +1,344 @@
+/// JWS Compact Serialization (RFC 7515) and JWT claims (RFC 7519, RFC 8725): signing tokens,
+/// and verifying them against a key set and a policy.
+namespace jose
+
+/// What a token must satisfy to verify.
+pub struct jose.Policy {
+    /// The algorithms accepted. Required: an empty list accepts nothing (RFC 8725 §3.1).
+    pub algs: Vec<jose.Alg>
+    /// The `iss` the token must carry exactly, when set.
+    pub issuer: str = ""
+    /// A value the token's `aud` must contain, when set.
+    pub audience: str = ""
+    /// The `typ` the header must carry, when set, compared without case and with an
+    /// `application/` prefix ignored (RFC 7515 §4.1.9): `"at+jwt"` for OAuth access tokens
+    /// (RFC 9068).
+    pub typ: str = ""
+    /// Whether `exp` is required (it's checked whenever present).
+    pub require_exp: bool = true
+    /// Clock skew tolerated for `exp`, `nbf` and `iat`, in seconds.
+    pub leeway_s: i64 = 0
+    /// The longest token accepted, in bytes.
+    pub max_len: u64 = 16_384
+}
+
+/// A JWS whose signature verified.
+pub struct jose.Jws {
+    pub alg: jose.Alg
+    /// The `kid` of the key that verified it, or `""`.
+    pub kid: str
+    /// The protected header, as a JSON object.
+    pub header: std.json.Value
+    pub payload: Vec<u8>
+}
+
+/// A verified token.
+pub struct jose.Verified {
+    pub alg: jose.Alg
+    /// The `kid` of the key that verified it, or `""`.
+    pub kid: str
+    /// The protected header and the claims, as JSON objects.
+    pub header: std.json.Value
+    pub claims: std.json.Value
+}
+
+/// Signs `claims` (a JSON object as text) with `key` and algorithm `alg`, with header
+/// members `typ` (`""` to leave it out) and the key's `kid`. RS256, RS384 and RS512 fail
+/// `Unsupported`: pkg/tls exports no constant-time RSA private operation for PKCS#1 v1.5.
+pub fn jose.sign(claims: str, key: jose.Jwk, alg: jose.Alg, typ: str) -> str needs { std.sys.Random } fails { jose.Error } {
+    let parsed = std.json.Value.parse(claims) catch {
+        std.json.Bad { .. } => fail malformed("the claims aren't JSON"),
+    }
+    if !parsed.is_object() { fail malformed("the claims must be a JSON object") }
+    no_duplicate_members(parsed, "claims")?
+    jose.sign_jws(std.bytes.of_str(claims), key, alg, typ)?
+}
+
+/// Signs any `payload` as a compact JWS: the header holds `alg`, `typ` (unless `""`) and the
+/// key's `kid`, in that order.
+pub fn jose.sign_jws(payload: [u8], key: jose.Jwk, alg: jose.Alg, typ: str) -> str needs { std.sys.Random } fails { jose.Error } {
+    if !jose.fits(key, alg) { fail jose.Error.NoKey { detail: "the key can't sign with ${alg.name()}" } }
+    let header = "{\"alg\":\"${alg.name()}\""
+    if !typ.is_empty() { header.push(",\"typ\":${std.json.encode(typ)}") }
+    if !key.kid.is_empty() { header.push(",\"kid\":${std.json.encode(key.kid)}") }
+    header.push("}")
+    let input = "${jose.b64(std.bytes.of_str(header))}.${jose.b64(payload)}"
+    let sig = jose.signature(std.bytes.of_str(input), key.material, alg)?
+    "${input}.${jose.b64(sig)}"
+}
+
+/// The signature of `input` under `alg` with private material `m`.
+priv fn jose.signature(input: [u8], m: jose.KeyMaterial, alg: jose.Alg) -> Vec<u8> needs { std.sys.Random } fails { jose.Error } {
+    match m {
+        .Oct { k } => match alg {
+            .HS256 => std.slice.to_vec(std.crypto.hmac_sha256(k, input)[0..32]),
+            .HS384 => std.slice.to_vec(std.crypto.hmac_sha384(k, input)[0..48]),
+            _ => std.slice.to_vec(std.crypto.hmac_sha512(k, input)[0..64]),
+        },
+        .Ec { curve, d, .. } => {
+            let scalar = d ?? fail jose.Error.BadKey { detail: "the EC key has no private part" }
+            let (der, size) = match curve {
+                .P256 => (tls.ecdsa_p256_sign(fixed32(scalar), std.crypto.sha256(input)[0..32]), 32u64),
+                .P384 => (tls.ecdsa_p384_sign(fixed48(scalar), std.crypto.sha384(input)[0..48]), 48u64),
+            }
+            jose.der_to_raw(der, size) ?? fail jose.Error.BadSignature
+        },
+        .Ed25519 { d, .. } => {
+            let seed = d ?? fail jose.Error.BadKey { detail: "the Ed25519 key has no private part" }
+            std.slice.to_vec(std.crypto.ed25519_sign_bytes(fixed32(seed), input)[0..64])
+        },
+        .Rsa { n, e, private } => {
+            if alg is .RS256 | .RS384 | .RS512 {
+                fail jose.Error.Unsupported { detail: "signing with ${alg.name()}: pkg/tls has no constant-time RSA private operation for PKCS#1 v1.5; use ${jose.pss_for(alg).name()}" }
+            }
+            let p = private ?? fail jose.Error.BadKey { detail: "the RSA key has no private part" }
+            let k = tls.ServerKey.rsa(n, e, p.d, p.p, p.q, p.dp, p.dq, p.qi) catch {
+                _ => fail jose.Error.BadKey { detail: "the RSA private key is refused" },
+            }
+            let seed = jose.random32()
+            let signed = try tls.rsa_pss_sign_message(k, alg.hash(), input, seed)
+            tls.ServerKey.wipe(move k)
+            match signed {
+                .Ok(sig) => sig,
+                .Err(_) => fail jose.Error.BadSignature,
+            }
+        },
+    }
+}
+
+priv fn jose.pss_for(a: jose.Alg) -> jose.Alg {
+    match a {
+        .RS384 => .PS384,
+        .RS512 => .PS512,
+        _ => .PS256,
+    }
+}
+
+priv fn jose.random32() -> [u8; 32] needs { std.sys.Random } {
+    let out = [0u8; 32]
+    let bytes = std.sys.Random.bytes(32) ?? []
+    for i in 0..std.num.min(bytes.len(), 32) { out[i] = bytes[i] }
+    out
+}
+
+/// Verifies `token` against `keys` and `policy` at Unix time `now` (seconds): its signature,
+/// then its header and claims. The header's `alg` must be one `policy.algs` lists; the key is
+/// chosen by `kid` when the header names one, and must fit the algorithm. Keys named in the
+/// header (`jwk`, `jku`, `x5u`, `x5c`) are never used.
+pub fn jose.verify(token: str, keys: Vec<jose.Jwk>, policy: jose.Policy, now: i64) -> jose.Verified fails { jose.Error } {
+    let jws = jose.verify_jws(token, keys, policy)?
+    // Only now, with the signature checked, is the payload parsed (RFC 8725 §3.4).
+    let claims = jose.json_object(jws.payload, "claims")?
+    jose.check_claims(claims, policy, now)?
+    jose.Verified { alg: jws.alg, kid: jws.kid, header: jws.header, claims }
+}
+
+/// Verifies a compact JWS's signature and header against `keys` and `policy` (its `algs`,
+/// `typ` and `max_len`; claims aren't read), for a payload that isn't a JWT.
+pub fn jose.verify_jws(token: str, keys: Vec<jose.Jwk>, policy: jose.Policy) -> jose.Jws fails { jose.Error } {
+    if policy.algs.is_empty() { fail jose.Error.AlgorithmRefused { alg: "(no algorithm is allowed)" } }
+    if token.len() > policy.max_len { fail malformed("the token is longer than ${policy.max_len} bytes") }
+    let parts = token.split(".")
+    if parts.len() != 3 { fail malformed("a compact JWS has three parts") }
+    let header_bytes = jose.unb64(parts[0])?
+    let header = jose.json_object(header_bytes, "header")?
+    let alg_name = (header.get_view("alg") ?? std.json.Value.Null).as_str() ?? fail malformed("the header has no alg")
+    let alg = jose.Alg.parse(alg_name) ?? fail jose.Error.AlgorithmRefused { alg: alg_name.clone() }
+    if !policy.algs.contains(alg) { fail jose.Error.AlgorithmRefused { alg: alg_name.clone() } }
+    jose.check_header(header, policy)?
+    let kid = match header.get_view("kid") {
+        .Some(k) => k.as_str() ?? fail malformed("kid must be a string"),
+        .None => "",
+    }
+    let signature = jose.unb64(parts[2])?
+    let input = std.bytes.of_str("${parts[0]}.${parts[1]}")
+    let tried: u64 = 0
+    let verified_kid: Option<str> = for k in keys {
+        if !kid.is_empty() && k.kid != kid { continue }
+        if !jose.fits(k, alg) { continue }
+        tried += 1
+        if tried > MAX_KEYS_TRIED { break .None }
+        if jose.signature_ok(input, signature, k.material, alg) { break .Some(k.kid.clone()) }
+    } else { .None }
+    let used = match verified_kid {
+        .Some(id) => id,
+        .None => {
+            if tried == 0 { fail jose.Error.NoKey { detail: if kid.is_empty() { "no key fits ${alg.name()}" } else { "no key ${kid} fits ${alg.name()}" } } }
+            fail jose.Error.BadSignature
+        },
+    }
+    jose.Jws { alg, kid: used, header, payload: jose.unb64(parts[1])? }
+}
+
+/// The most keys one token is checked against, so a token without a `kid` can't make a large
+/// key set cost a signature check per key.
+const MAX_KEYS_TRIED: u64 = 8
+
+priv fn jose.json_object(bytes: [u8], what: str) -> std.json.Value fails { jose.Error } {
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail malformed("the ${what} isn't UTF-8"),
+    }
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail malformed("the ${what} isn't JSON"),
+    }
+    if !v.is_object() { fail malformed("the ${what} must be a JSON object") }
+    no_duplicate_members(v, what)?
+    v
+}
+
+/// Refuses header members that change how a token is read (RFC 7515 §4.1.11, RFC 7797,
+/// RFC 7516 `zip`), and a `typ` other than the policy's.
+priv fn jose.check_header(h: std.json.Value, policy: jose.Policy) fails { jose.Error } {
+    // No extension is understood, so any `crit` must be refused.
+    if h.get_view("crit").is_some() { fail jose.Error.HeaderRefused { detail: "crit extensions aren't supported" } }
+    if h.get_view("b64").is_some() { fail jose.Error.HeaderRefused { detail: "unencoded payloads (b64) aren't supported" } }
+    if h.get_view("zip").is_some() { fail jose.Error.HeaderRefused { detail: "compressed payloads (zip) aren't supported" } }
+    if h.get_view("enc").is_some() { fail jose.Error.HeaderRefused { detail: "encrypted tokens (JWE) aren't supported" } }
+    if !policy.typ.is_empty() {
+        let typ = (h.get_view("typ") ?? std.json.Value.Null).as_str() ?? fail jose.Error.HeaderRefused { detail: "the header has no typ; ${policy.typ} is required" }
+        if jose.media_type(typ) != jose.media_type(policy.typ) { fail jose.Error.HeaderRefused { detail: "typ ${typ} isn't ${policy.typ}" } }
+    }
+}
+
+/// `t` lower-cased, without an `application/` prefix.
+priv fn jose.media_type(t: str) -> str {
+    let l = t.lower()
+    if l.starts_with("application/") { return l[12..l.len()].clone() }
+    l
+}
+
+/// Checks the registered claims RFC 7519 §4.1 defines, as `policy` asks.
+priv fn jose.check_claims(c: std.json.Value, policy: jose.Policy, now: i64) fails { jose.Error } {
+    let leeway = std.num.max(policy.leeway_s, 0)
+    match jose.numeric_date(c, "exp")? {
+        .Some(exp) => if now - leeway >= exp { fail jose.Error.Expired },
+        .None => if policy.require_exp { fail jose.Error.ClaimRefused { claim: "exp", detail: "the token has no exp" } },
+    }
+    if jose.numeric_date(c, "nbf")? is .Some(nbf) {
+        if now + leeway < nbf { fail jose.Error.NotYetValid }
+    }
+    if jose.numeric_date(c, "iat")? is .Some(iat) {
+        if now + leeway < iat { fail jose.Error.NotYetValid }
+    }
+    if !policy.issuer.is_empty() {
+        let iss = (c.get_view("iss") ?? std.json.Value.Null).as_str() ?? fail jose.Error.ClaimRefused { claim: "iss", detail: "the token has no iss" }
+        if iss != policy.issuer { fail jose.Error.ClaimRefused { claim: "iss", detail: "iss ${iss} isn't ${policy.issuer}" } }
+    }
+    if !policy.audience.is_empty() {
+        let aud = c.get_view("aud") ?? fail jose.Error.ClaimRefused { claim: "aud", detail: "the token has no aud" }
+        if !jose.audience_has(aud, policy.audience)? { fail jose.Error.ClaimRefused { claim: "aud", detail: "aud doesn't name ${policy.audience}" } }
+    }
+}
+
+/// A NumericDate claim, rounded down to whole seconds, or `None` when absent. Anything other
+/// than a finite number fails.
+priv fn jose.numeric_date(c: std.json.Value, name: str) -> Option<i64> fails { jose.Error } {
+    let v = c.get_view(name) ?? return .None
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    let f = v.as_f64() ?? fail jose.Error.ClaimRefused { claim: name.clone(), detail: "${name} must be a number" }
+    if !(f == f) || f > 9.0e15 || f < -9.0e15 { fail jose.Error.ClaimRefused { claim: name.clone(), detail: "${name} is out of range" } }
+    let whole = f.to_i64()
+    .Some(if whole.to_f64() > f { whole - 1 } else { whole })
+}
+
+/// Whether `aud` (a string, or an array of strings) contains `want`.
+priv fn jose.audience_has(aud: std.json.Value, want: str) -> bool fails { jose.Error } {
+    if aud.as_str() is .Some(s) { return s == want }
+    if !aud.is_array() { fail jose.Error.ClaimRefused { claim: "aud", detail: "aud must be a string or an array of strings" } }
+    let found = false
+    for i in 0..aud.len() {
+        let s = (aud.at_view(i) ?? std.json.Value.Null).as_str() ?? fail jose.Error.ClaimRefused { claim: "aud", detail: "aud must hold strings" }
+        if s == want { found = true }
+    }
+    found
+}
+
+/// Whether `sig` is a valid `alg` signature over `input` under public material `m` (`fits`
+/// already checked the pairing).
+priv fn jose.signature_ok(input: [u8], sig: [u8], m: jose.KeyMaterial, alg: jose.Alg) -> bool {
+    match m {
+        .Oct { k } => match alg {
+            .HS256 => sig.len == 32 && std.crypto.hmac_sha256_verify(k, input, sig),
+            .HS384 => sig.len == 48 && std.crypto.hmac_sha384_verify(k, input, sig),
+            .HS512 => sig.len == 64 && std.crypto.hmac_sha512_verify(k, input, sig),
+            _ => false,
+        },
+        .Rsa { n, e, .. } => {
+            if sig.len != n.len() { return false }
+            let ok = match alg {
+                .RS256 => try tls.rsa_pkcs1_verify(n, e, .Sha256, std.crypto.sha256(input)[0..32], sig),
+                .RS384 => try tls.rsa_pkcs1_verify(n, e, .Sha384, std.crypto.sha384(input)[0..48], sig),
+                .RS512 => try tls.rsa_pkcs1_verify(n, e, .Sha512, std.crypto.sha512(input)[0..64], sig),
+                .PS256 => try tls.rsa_pss_verify(n, e, .Sha256, std.crypto.sha256(input)[0..32], sig),
+                .PS384 => try tls.rsa_pss_verify(n, e, .Sha384, std.crypto.sha384(input)[0..48], sig),
+                .PS512 => try tls.rsa_pss_verify(n, e, .Sha512, std.crypto.sha512(input)[0..64], sig),
+                _ => return false,
+            }
+            ok.is_ok()
+        },
+        .Ec { curve, x, y, .. } => {
+            let size = curve.len()
+            // JWS carries r || s, each exactly the curve's size (RFC 7518 §3.4).
+            if sig.len != 2 * size { return false }
+            let der = jose.raw_to_der(sig, size)
+            let point = ec_point(x, y)
+            let ok = match curve {
+                .P256 => try tls.ecdsa_verify(curve, point, std.crypto.sha256(input)[0..32], der),
+                .P384 => try tls.ecdsa_verify(curve, point, std.crypto.sha384(input)[0..48], der),
+            }
+            ok.is_ok()
+        },
+        .Ed25519 { x, .. } => {
+            if sig.len != 64 { return false }
+            std.crypto.ed25519_verify_bytes(fixed32(x), input, sig) is .Valid
+        },
+    }
+}
+
+/// An ECDSA signature `r || s` (each `size` bytes) as DER `SEQUENCE { INTEGER r, INTEGER s }`.
+pub fn jose.raw_to_der(sig: [u8], size: u64) -> Vec<u8> {
+    let r = jose.der_integer(sig[0..size])
+    let s = jose.der_integer(sig[size..2 * size])
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x30)
+    out.push_byte((r.len() + s.len()).to_u8())
+    out.push_bytes(r)
+    out.push_bytes(s)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A big-endian unsigned integer as a minimal DER INTEGER.
+priv fn jose.der_integer(m: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while at + 1 < m.len && m[at] == 0 { at += 1 }
+    let pad = (m[at] & 0x80) != 0
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x02)
+    out.push_byte((m.len - at + if pad { 1 } else { 0 }).to_u8())
+    if pad { out.push_byte(0) }
+    out.push_bytes(m[at..m.len])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A DER ECDSA signature as `r || s`, each left-padded to `size` bytes, or `None` when it isn't
+/// one. Only reads what pkg/tls itself writes, so short lengths only.
+pub fn jose.der_to_raw(der: [u8], size: u64) -> Option<Vec<u8>> {
+    if der.len < 8 || der[0] != 0x30 || der[1].to_u64() != der.len - 2 { return .None }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 2
+    for _ in 0..2 {
+        if at + 2 > der.len || der[at] != 0x02 { return .None }
+        let len = der[at + 1].to_u64()
+        let start = at + 2
+        if len == 0 || start + len > der.len { return .None }
+        let v = der[start..start + len]
+        let skip: u64 = if v[0] == 0 { 1 } else { 0 }
+        let digits = len - skip
+        if digits > size { return .None }
+        for _ in digits..size { out.push_byte(0) }
+        out.push_bytes(v[skip..len])
+        at = start + len
+    }
+    if at != der.len { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

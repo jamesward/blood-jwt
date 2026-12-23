@@ -1,0 +1,22 @@
+# Blood store
+.blood/
+
+# Build output
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# Local dev shell (points at a local nixpkgs checkout)
+flake.nix
+flake.lock
+.direnv/
+
+# Agent skills linked from the local toolchain
+.kiro/skills
+
+# IDE
+.idea/
