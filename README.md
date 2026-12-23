@@ -105,13 +105,21 @@ provide { jose.KeySet.Remote(source) } {
 `jose.KeySet.Remote` fetches the set over HTTPS (redirects aren't followed, private addresses
 are refused) and caches it for `max_age_s` (an hour). A token naming a `kid` the set doesn't
 hold makes it fetch again, because the issuer may have rotated its keys, but at most once per
-`min_refresh_s` (a minute). When a refresh fails, the keys already held stay in use.
+`min_refresh_s` (a minute, never under a second). One worker fetches at a time; the others use
+the keys held meanwhile, or wait for the first ones. When a refresh fails, or brings an empty
+set, the keys held stay in use for up to `max_stale_s` (a day) after the last successful fetch,
+and are refused after that. A first load that fails is retried after 5 seconds at the soonest.
+`jose.verify_remote` checks the token's header before asking for keys, so a token it would
+refuse can't make the set refresh. The cache lives as long as the `provide` that holds the
+layer, so provide it once, around the server.
 `jose.KeySet.Static(keys)` serves a fixed list.
 
 ## Security notes
 
-- An adversarial review of verification, key parsing and signing is in
-  [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md), with how each finding was resolved.
+- Adversarial reviews of verification, key parsing and signing
+  ([`SECURITY-REVIEW.md`](SECURITY-REVIEW.md)) and of remote key sets
+  ([`SECURITY-REVIEW-JWKS.md`](SECURITY-REVIEW-JWKS.md)) are in the repository, with how each
+  finding was resolved.
 - ECDSA signatures are malleable: `(r, n - s)` verifies as well as `(r, s)`. Don't key a
   replay cache on the signature or the token text; use `jti`.
 - JSON strings with unpaired UTF-16 surrogates read as U+FFFD, so two such `kid` or `iss`

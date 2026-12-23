@@ -71,11 +71,14 @@ test "jwks: keys are fetched once, refetched for a rotated kid, and rate-limited
                     let a = jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?.kid
                     let b = jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?.kid
                     let after_one = hits(state)
-                    // The issuer rotates to k2: a token naming it makes the set be fetched again.
+                    // The issuer rotates to k2: a token naming it makes the set be fetched again,
+                    // once the one-second floor on refreshes has passed.
                     serve(state, published([("k2", OTHER_ED25519)])?, 200)
+                    std.sys.Clock.sleep(std.time.millis(1100))
                     let c = jose.verify_remote(signed("k2", OTHER_ED25519)?, policy, 1_900_000_000)?.kid
                     let after_rotation = hits(state)
                     // A kid nobody has fetches once more, then still fails.
+                    std.sys.Clock.sleep(std.time.millis(1100))
                     let unknown = err_of(try jose.verify_remote(signed("k9", OTHER_ED25519)?, policy, 1_900_000_000))
                     (a, b, after_one, c, after_rotation, unknown)
                 }
@@ -139,5 +142,136 @@ test "jwks: a URL must be https unless allowed, and a private address is refused
         assert err_of(plain).contains("must be https")
         let private = try { provide { http.tls.Live, http.DnsLookup } { jose.fetch_jwks(jose.JwksSource { url: "http://127.0.0.1:1/jwks", allow_http: true })? } }
         assert err_of(private).starts_with("Error.NoKey")
+    }
+}
+
+/// Starts the test JWK Set server on a free port, runs `body` with its URL and state, and
+/// stops it.
+priv fn with_jwks_server<R>(body: str, status: u16, run: (str, std.sync.Shared<std.sync.Mutex<Served>>) -> R) -> R needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let state = std.sync.Shared.new_mutex<Served>(Served { body: body.clone(), status })
+    defer std.sync.Shared.release_mutex<Served>(move state)
+    scope {
+        let server = fork { serve_jwks(listener, state) }
+        defer std.tasks.Task.cancel(move server)
+        run("http://127.0.0.1:${port}/jwks", state)
+    }
+}
+
+priv fn local(url: str) -> jose.JwksSource { jose.JwksSource { url: url.clone(), allow_http: true, allow_private: true } }
+
+priv fn any_policy() -> jose.Policy { jose.Policy { issuer: .Any, audience: .Any, algs: [.EdDSA] } }
+
+/// Verifies a token naming an unknown kid for `ms` milliseconds, ignoring the results; answers
+/// how many tries it made.
+priv fn hammer(token: str, ms: i64) -> u64 needs { jose.KeySet, std.sys.Clock } {
+    let until = std.sys.Clock.now() + (ms * 1_000_000).to_u64()
+    let n: u64 = 0
+    while std.sys.Clock.now() < until {
+        let _ = try jose.verify_remote(token, any_policy(), 1_900_000_000)
+        n += 1
+    }
+    n
+}
+
+test "jwks review H1: many workers asking for unknown kids at once don't crash it, and share fetches" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let fetches = with_jwks_server(published([("k1", RFC8037_KEY)])?, 200) { url, state =>
+            let token = (try signed("nobody", RFC8037_KEY)).ok() ?? ""
+            provide { jose.KeySet.Remote(jose.JwksSource { min_refresh_s: 1, ..local(url) }) } {
+                let _ = std.tasks.run_workers(16) { _ => hammer(token, 3000) }
+            }
+            hits(state)
+        }?
+        // Three seconds of 16 workers: about one fetch per second, never one per lookup.
+        assert fetches >= 2
+        assert fetches <= 5
+    }
+}
+
+test "jwks review M1: before the first keys arrive, a failing issuer is retried with backoff" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (fetches, error) = with_jwks_server("down", 503, { url, state =>
+            let token = (try signed("k1", RFC8037_KEY)).ok() ?? ""
+            let error = provide { jose.KeySet.Remote(jose.JwksSource { min_refresh_s: 3600, ..local(url) }) } {
+                let last = ""
+                for _ in 0..10 { last = err_of(try jose.verify_remote(token, any_policy(), 1_900_000_000)) }
+                last
+            }
+            (hits(state), error)
+        })?
+        assert fetches == 1
+        assert error.contains("couldn't be fetched")
+    }
+}
+
+test "jwks review L1: keys too long without a successful refresh are refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let results = with_jwks_server(published([("k1", RFC8037_KEY)])?, 200) { url, state =>
+            let token = (try signed("k1", RFC8037_KEY)).ok() ?? ""
+            provide { jose.KeySet.Remote(jose.JwksSource { max_age_s: 1, max_stale_s: 2, min_refresh_s: 1, ..local(url) }) } {
+                let fresh = err_of(try jose.verify_remote(token, any_policy(), 1_900_000_000))
+                serve(state, "down", 503)
+                std.sys.Clock.sleep(std.time.millis(1100))
+                // Stale, the refresh fails, the held keys are still within max_stale_s.
+                let stale = err_of(try jose.verify_remote(token, any_policy(), 1_900_000_000))
+                std.sys.Clock.sleep(std.time.millis(1200))
+                let too_old = err_of(try jose.verify_remote(token, any_policy(), 1_900_000_000))
+                // An empty set never replaces the keys either.
+                serve(state, "{\"keys\":[]}", 200)
+                std.sys.Clock.sleep(std.time.millis(1100))
+                let after_empty = err_of(try jose.verify_remote(token, any_policy(), 1_900_000_000))
+                (fresh, stale, too_old, after_empty)
+            }
+        }?
+        let (fresh, stale, too_old, after_empty) = results
+        assert fresh == "ok"
+        assert stale == "ok"
+        assert too_old.contains("too old")
+        assert after_empty.contains("too old")
+    }
+}
+
+test "jwks review L2/L4: extreme intervals neither trap nor turn the rate limit off" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (huge, floor_hits) = with_jwks_server(published([("k1", RFC8037_KEY)])?, 200) { url, state =>
+            let token = (try signed("k1", RFC8037_KEY)).ok() ?? ""
+            let unknown = (try signed("k9", RFC8037_KEY)).ok() ?? ""
+            let huge = provide { jose.KeySet.Remote(jose.JwksSource { max_age_s: std.u64.MAX, min_refresh_s: std.u64.MAX, max_stale_s: std.u64.MAX, ..local(url) }) } {
+                err_of(try jose.verify_remote(token, any_policy(), 1_900_000_000))
+            }
+            let before = hits(state)
+            provide { jose.KeySet.Remote(jose.JwksSource { max_age_s: 0, min_refresh_s: 0, ..local(url) }) } {
+                for _ in 0..20 { let _ = try jose.verify_remote(unknown, any_policy(), 1_900_000_000) }
+            }
+            (huge, hits(state) - before)
+        }?
+        assert huge == "ok"
+        assert floor_hits == 1
+    }
+}
+
+test "jwks review L3: a header verification refuses never reaches the key set" {
+    provide { std.sys.Host } {
+        let parts = signed("k1", RFC8037_KEY)?.split(".")
+        let headers = [
+            "{\"alg\":\"none\",\"kid\":\"k1\"}",
+            "{\"alg\":\"EdDSA\",\"kid\":\"a\",\"kid\":\"b\"}",
+            "[1]",
+            "{\"alg\":\"HS256\",\"kid\":\"k1\"}",
+            "{\"alg\":\"EdDSA\",\"kid\":\"\"}",
+        ]
+        provide { jose.KeySet.Static([]) } {
+            for h in headers {
+                let t = "${jose.b64(std.bytes.of_str(h))}.${parts[1]}.${parts[2]}"
+                let e = err_of(try jose.verify_remote(t, any_policy(), 1_900_000_000))
+                // NoKey would mean the key set was asked.
+                assert !e.starts_with("Error.NoKey")
+            }
+        }
+        assert (try jose.peek_kid("${jose.b64(std.bytes.of_str("{\"alg\":\"EdDSA\",\"kid\":\"a\",\"kid\":\"b\"}"))}.x.y")).is_err()
     }
 }
