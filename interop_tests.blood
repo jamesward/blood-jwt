@@ -80,9 +80,9 @@ test "interop: every token panva/jose mints verifies here" {
             let t = tokens.at(i)?.as_str() ?? ""
             let alg = jose.Alg.parse(jose.peek_kid(t)?) ?? return assert false
             let policy = if alg is .HS256 {
-                jose.Policy { algs: [alg] }
+                jose.Policy { issuer: .Any, audience: .Any, algs: [alg] }
             } else {
-                jose.Policy { algs: [alg], issuer: "https://issuer.example", audience: "https://mcp.example/mcp", typ: "at+jwt" }
+                jose.Policy { algs: [alg], issuer: .Value("https://issuer.example"), audience: .Value("https://mcp.example/mcp"), typ: "at+jwt" }
             }
             let all: Vec<jose.Jwk> = keys.clone()
             all.push(hs.clone())

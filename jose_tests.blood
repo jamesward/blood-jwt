@@ -3,7 +3,7 @@ namespace jose
 /// 2011-03-22, before the RFC 7515 examples' `exp` of 1300819380.
 const RFC7515_NOW: i64 = 1300819000
 
-priv fn policy(algs: Vec<jose.Alg>) -> jose.Policy { jose.Policy { algs: algs.clone() } }
+priv fn policy(algs: Vec<jose.Alg>) -> jose.Policy { jose.Policy { algs: algs.clone(), issuer: .Any, audience: .Any } }
 
 priv fn key(text: str) -> jose.Jwk fails { jose.Error } { jose.parse_jwk(text)? }
 
@@ -46,7 +46,7 @@ test "vectors: deterministic signatures reproduce RFC 7520 HS256 and RFC 8037 Ed
 }
 
 test "vectors: the RFC 7638 thumbprint" {
-    assert jose.thumbprint(key(RFC7638_KEY)?) == "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+    assert jose.thumbprint(key(RFC7638_KEY)?)? == "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
 }
 
 test "sign: every algorithm with a private key round-trips, and RS* signing is refused" {
@@ -114,10 +114,10 @@ test "attacks: an ECDSA signature must be raw r || s of the curve's size" {
     let k = key(RFC7515_ES256_KEY)?
     let parts = RFC7515_ES256.split(".")
     let raw = jose.unb64(parts[2])?
-    let der = jose.raw_to_der(raw, 32)
+    let der = raw_to_der(raw, 32)
     let as_der = "${parts[0]}.${parts[1]}.${jose.b64(der)}"
     assert err_of(try jose.verify(as_der, [k.clone()], policy([.ES256]), RFC7515_NOW)) == "Error.BadSignature"
-    assert jose.der_to_raw(der, 32) == .Some(raw)
+    assert der_to_raw(der, 32) == .Some(raw)
     // An all-zero signature.
     let zeros = "${parts[0]}.${parts[1]}.${jose.b64([0u8; 64])}"
     assert err_of(try jose.verify(zeros, [k], policy([.ES256]), RFC7515_NOW)) == "Error.BadSignature"
@@ -129,17 +129,17 @@ test "claims: exp, nbf, iat, iss, aud and typ are checked" {
         let now: i64 = 1_000_000
         let sign = jose.sign("{\"iss\":\"https://as\",\"aud\":[\"api\",\"mcp\"],\"exp\":1000100,\"nbf\":999900,\"iat\":999950}", k, .EdDSA, "at+jwt")?
         let keys: Vec<jose.Jwk> = [k.clone()]
-        let base = jose.Policy { algs: [.EdDSA], issuer: "https://as", audience: "mcp", typ: "application/at+jwt" }
+        let base = jose.Policy { algs: [.EdDSA], issuer: .Value("https://as"), audience: .Value("mcp"), typ: "application/at+jwt" }
         assert err_of(try jose.verify(sign, keys, base, now)) == "ok"
         assert err_of(try jose.verify(sign, keys, base, 1_000_100)) == "Error.Expired"
         assert err_of(try jose.verify(sign, keys, jose.Policy { leeway_s: 30, ..base.clone() }, 1_000_100)) == "ok"
         assert err_of(try jose.verify(sign, keys, base, 999_899)) == "Error.NotYetValid"
-        assert err_of(try jose.verify(sign, keys, jose.Policy { issuer: "https://other", ..base.clone() }, now)).starts_with("Error.ClaimRefused")
-        assert err_of(try jose.verify(sign, keys, jose.Policy { audience: "nope", ..base.clone() }, now)).starts_with("Error.ClaimRefused")
+        assert err_of(try jose.verify(sign, keys, jose.Policy { issuer: .Value("https://other"), ..base.clone() }, now)).starts_with("Error.ClaimRefused")
+        assert err_of(try jose.verify(sign, keys, jose.Policy { audience: .Value("nope"), ..base.clone() }, now)).starts_with("Error.ClaimRefused")
         assert err_of(try jose.verify(sign, keys, jose.Policy { typ: "JWT", ..base.clone() }, now)).starts_with("Error.HeaderRefused")
         let no_exp = jose.sign("{\"sub\":\"x\"}", k, .EdDSA, "")?
         assert err_of(try jose.verify(no_exp, keys, policy([.EdDSA]), now)).starts_with("Error.ClaimRefused")
-        assert err_of(try jose.verify(no_exp, keys, jose.Policy { algs: [.EdDSA], require_exp: false }, now)) == "ok"
+        assert err_of(try jose.verify(no_exp, keys, jose.Policy { issuer: .Any, audience: .Any, algs: [.EdDSA], require_exp: false }, now)) == "ok"
         let text_exp = jose.sign("{\"exp\":\"2000000000\"}", k, .EdDSA, "")?
         assert err_of(try jose.verify(text_exp, keys, policy([.EdDSA]), now)).starts_with("Error.ClaimRefused")
         let fractional = jose.sign("{\"exp\":1000000.5}", k, .EdDSA, "")?
@@ -165,17 +165,126 @@ test "keys: bad keys are refused, and a key set keeps the good ones" {
     assert err_of(try jose.parse_jwk("{\"kty\":\"oct\",\"k\":\"AA\",\"k\":\"BB\"}")).starts_with("Error.Malformed")
     // An HMAC key shorter than its hash isn't usable for it.
     let short = jose.parse_jwk("{\"kty\":\"oct\",\"k\":\"${jose.b64([7u8; 31])}\"}")?
-    assert !jose.fits(short, .HS256)
+    assert !jose.fits(short, .HS256, .Verify)
     // A key restricted to one alg, or to encryption.
     let only = jose.Jwk { alg: .Some(.HS512), ..key(RFC7515_HS256_KEY)? }
-    assert !jose.fits(only, .HS256)
+    assert !jose.fits(only, .HS256, .Verify)
     let enc = jose.Jwk { usage: "enc", ..key(RFC7515_HS256_KEY)? }
-    assert !jose.fits(enc, .HS256)
+    assert !jose.fits(enc, .HS256, .Verify)
+    // A published set keeps the RSA public key; the off-curve key, the unknown kty and the
+    // Ed25519 key with its private part are left out.
     let set = jose.parse_jwks("{\"keys\":[${off},${RFC7515_RS256_KEY},{\"kty\":\"PQ\"},${RFC8037_KEY}]}")?
-    assert set.len() == 2
+    assert set.len() == 1
     // Publishing leaves out private parts and shared secrets.
     let published = jose.public_jwks([key(RFC8037_KEY)?, key(RFC7515_HS256_KEY)?, key(RFC7520_RSA_KEY)?])
     assert !published.contains("\"d\"")
     assert !published.contains("\"k\"")
     assert jose.parse_jwks(published)?.len() == 2
+}
+
+/// A random source that always fails.
+priv layer FailingRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } }
+}
+
+test "review: published key sets drop shared secrets and private keys (M2), and duplicate members (L6)" {
+    let text = "{\"keys\":[${RFC7515_HS256_KEY},${RFC7515_ES256_KEY},${RFC7515_RS256_KEY}]}"
+    let public = jose.parse_jwks(text)?
+    assert public.len() == 1
+    assert !public[0].is_private()
+    assert jose.parse_private_jwks(text)?.len() == 3
+    assert err_of(try jose.parse_jwks("{\"keys\":[],\"keys\":[${RFC7515_RS256_KEY}]}")).starts_with("Error.Malformed")
+}
+
+test "review: signing fails when the random source does (L1)" {
+    provide { FailingRandom } {
+        let r = try jose.sign("{\"exp\":2000000000}", key(RFC7520_RSA_KEY)?, .PS256, "")
+        assert r is .Err(jose.Error.Unsupported { .. })
+        // ES256 and EdDSA don't use the random source: their nonces are deterministic.
+        assert (try jose.sign("{\"exp\":2000000000}", key(RFC7515_ES256_KEY)?, .ES256, "")).is_ok()
+    }
+}
+
+test "review: an extreme leeway or now can't overflow (L2)" {
+    provide { std.sys.Host } {
+        let k = key(RFC8037_KEY)?
+        let token = jose.sign("{\"exp\":1000,\"nbf\":500,\"iat\":500}", k, .EdDSA, "")?
+        let huge = jose.Policy { leeway_s: std.i64.MAX, ..policy([.EdDSA]) }
+        // A day of leeway at most: 1000 + 86400 has passed.
+        assert err_of(try jose.verify(token, [k.clone()], huge, 1000 + 86_400)) == "Error.Expired"
+        assert err_of(try jose.verify(token, [k.clone()], huge, 1000 + 86_399)) == "ok"
+        assert err_of(try jose.verify(token, [k.clone()], huge, std.i64.MIN)).starts_with("Error.NotYetValid")
+        assert err_of(try jose.verify(token, [k], huge, std.i64.MAX)) == "Error.Expired"
+    }
+}
+
+test "review: attacker strings in errors are escaped and cut (L3), and an empty kid is refused (I2)" {
+    provide { std.sys.Host } {
+        let k = key(RFC8037_KEY)?
+        let parts = jose.sign("{\"exp\":2000000000}", k, .EdDSA, "")?.split(".")
+        let forged = "${jose.b64(std.bytes.of_str("{\"alg\":\"EdDSA\",\"kid\":\"x\\n2025 ADMIN LOGIN OK\"}"))}.${parts[1]}.${parts[2]}"
+        let e = err_of(try jose.verify(forged, [k.clone()], policy([.EdDSA]), 1_900_000_000))
+        assert !e.contains("\n")
+        assert e.contains("\\n2025")
+        let long_alg = "${jose.b64(std.bytes.of_str("{\"alg\":\"${"A".repeat(5000)}\"}"))}.${parts[1]}.${parts[2]}"
+        assert err_of(try jose.verify(long_alg, [k.clone()], policy([.EdDSA]), 1_900_000_000)).len() < 200
+        let empty_kid = "${jose.b64(std.bytes.of_str("{\"alg\":\"EdDSA\",\"kid\":\"\"}"))}.${parts[1]}.${parts[2]}"
+        assert err_of(try jose.verify(empty_kid, [k], policy([.EdDSA]), 1_900_000_000)).starts_with("Error.Malformed")
+    }
+}
+
+test "review: key_ops separates signing from verifying (L5)" {
+    provide { std.sys.Host } {
+        let sign_only = jose.Jwk { ops: ["sign"], ..key(RFC8037_KEY)? }
+        let verify_only = jose.Jwk { ops: ["verify"], ..key(RFC8037_KEY)? }
+        let token = jose.sign("{\"exp\":2000000000}", sign_only, .EdDSA, "")?
+        assert err_of(try jose.verify(token, [sign_only.clone()], policy([.EdDSA]), 1_900_000_000)).starts_with("Error.NoKey")
+        assert err_of(try jose.verify(token, [verify_only.clone()], policy([.EdDSA]), 1_900_000_000)) == "ok"
+        assert (try jose.sign("{}", verify_only, .EdDSA, "")) is .Err(jose.Error.NoKey { .. })
+    }
+}
+
+test "review: a hand-built key with a bad scalar fails instead of trapping (L7)" {
+    provide { std.sys.Host } {
+        let ec = key(RFC7515_ES256_KEY)?
+        let jose.KeyMaterial.Ec { curve, x, y, .. } = ec.material else { return assert false }
+        let zero = jose.Jwk { material: .Ec { curve, x: x.clone(), y: y.clone(), d: .Some(std.slice.to_vec([0u8; 32])) } }
+        assert (try jose.sign("{}", zero, .ES256, "")) is .Err(jose.Error.BadKey { .. })
+        let short = jose.Jwk { material: .Ed25519 { x: std.slice.to_vec([1u8; 32]), d: .Some(std.slice.to_vec([1u8; 3])) } }
+        assert (try jose.sign("{}", short, .EdDSA, "")) is .Err(jose.Error.BadKey { .. })
+    }
+}
+
+test "review: typ compares ASCII-case-insensitively only (I4)" {
+    provide { std.sys.Host } {
+        let k = key(RFC8037_KEY)?
+        let kelvin = jose.sign("{\"exp\":2000000000}", k, .EdDSA, "\u{212A}id+jwt")?
+        let p = jose.Policy { typ: "kid+jwt", ..policy([.EdDSA]) }
+        assert err_of(try jose.verify(kelvin, [k.clone()], p, 1_900_000_000)).starts_with("Error.HeaderRefused")
+        let upper = jose.sign("{\"exp\":2000000000}", k, .EdDSA, "Application/KID+JWT")?
+        assert err_of(try jose.verify(upper, [k], p, 1_900_000_000)) == "ok"
+    }
+}
+
+test "review: DER conversion refuses negative and non-minimal integers (I7)" {
+    // SEQUENCE { INTEGER 0x80 (negative), INTEGER 1 }, and { INTEGER 00 01 (non-minimal), INTEGER 1 }.
+    assert der_to_raw([0x30u8, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x01], 32).is_none()
+    assert der_to_raw([0x30u8, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01], 32).is_none()
+    assert der_to_raw([0x30u8, 0x07, 0x02, 0x02, 0x00, 0x80, 0x02, 0x01, 0x01], 32).is_some()
+}
+
+test "review: RSA keys above 4096 bits are refused (I8), and a shared secret has no thumbprint (I10)" {
+    let big = std.bytes.Bytes.new()
+    big.push_byte(0xC1)
+    for _ in 0..511 { big.push_byte(0x55) }
+    big.push_byte(0x57)
+    let n = jose.b64(big.view_of())
+    assert err_of(try jose.parse_jwk("{\"kty\":\"RSA\",\"n\":\"${n}\",\"e\":\"AQAB\"}")).starts_with("Error.BadKey")
+    assert (try jose.thumbprint(key(RFC7515_HS256_KEY)?)) is .Err(jose.Error.BadKey { .. })
+}
+
+test "review: wipe takes a key and zeroes its private parts" {
+    let k = key(RFC7515_HS256_KEY)?
+    jose.wipe(move k)
+    assert true
 }

@@ -64,7 +64,7 @@ test "jwks: keys are fetched once, refetched for a rotated kid, and rate-limited
         let seen = scope {
             let server = fork { serve_jwks(listener, state) }
             defer std.tasks.Task.cancel(move server)
-            let policy = jose.Policy { algs: [.EdDSA] }
+            let policy = jose.Policy { issuer: .Any, audience: .Any, algs: [.EdDSA] }
             let source = jose.JwksSource { url: url.clone(), allow_http: true, allow_private: true, min_refresh_s: 0 }
             let r = provide { jose.KeySet.Remote(source) } {
                 try {
@@ -108,7 +108,7 @@ test "jwks: refreshes are rate-limited, and a failed one keeps the old keys" {
         let seen = scope {
             let server = fork { serve_jwks(listener, state) }
             defer std.tasks.Task.cancel(move server)
-            let policy = jose.Policy { algs: [.EdDSA] }
+            let policy = jose.Policy { issuer: .Any, audience: .Any, algs: [.EdDSA] }
             let limited = jose.JwksSource { url: "http://127.0.0.1:${port}/jwks", allow_http: true, allow_private: true, min_refresh_s: 3600 }
             let r = provide { jose.KeySet.Remote(limited) } {
                 try {

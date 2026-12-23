@@ -101,3 +101,24 @@ pub enum jose.Error {
 }
 
 priv fn jose.malformed(detail: str) -> jose.Error { jose.Error.Malformed { detail: detail.clone() } }
+
+/// What a claim must be: one value, or anything (an explicit choice, so a check can't be left
+/// out by accident).
+pub enum jose.Expect {
+    Value(str)
+    Any
+}
+
+/// What a key is used for.
+@derive(Copy, Eq, std.Show)
+pub enum jose.Op {
+    Sign
+    Verify
+}
+
+/// `s` from a token or key, made safe to put in an error message: JSON-quoted (so line breaks
+/// and control characters are escaped) and cut to 64 bytes.
+priv fn jose.shown(s: str) -> str {
+    let cut = if s.len() > 64 { "${s[0..s.floor_char_boundary(64)]}..." } else { s.clone() }
+    std.json.encode(cut)
+}

@@ -10,8 +10,8 @@ test "readme: verifying a token" {
         let keys = jose.parse_jwks(jwks_json)?
         let policy = jose.Policy {
             algs: [.RS256, .ES256],
-            issuer: "https://issuer.example",
-            audience: "https://mcp.example/mcp",
+            issuer: .Value("https://issuer.example"),
+            audience: .Value("https://mcp.example/mcp"),
             typ: "at+jwt",
         }
         let verified = jose.verify(token, keys, policy, now_s)?
@@ -25,7 +25,7 @@ test "readme: signing" {
         let private_jwk_json = jose.RFC7515_ES256_KEY
         let key = jose.parse_jwk(private_jwk_json)?
         let token = jose.sign("{\"sub\":\"ada\",\"exp\":2000000000}", key, .ES256, "JWT")?
-        assert jose.verify(token, [key], jose.Policy { algs: [.ES256] }, 1_900_000_000)?.alg == .ES256
+        assert jose.verify(token, [key], jose.Policy { issuer: .Any, audience: .Any, algs: [.ES256] }, 1_900_000_000)?.alg == .ES256
     }
 }
 
