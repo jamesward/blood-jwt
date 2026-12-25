@@ -27,3 +27,7 @@ Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file rec
 ## Maintenance routine
 
 `.factory/MAINTENANCE.md`, run by a scheduled routine.
+
+## Exceptions
+
+- `blood-lint.json` allows `sleep_in_test`: the JWKS tests wait out real refresh windows against a real server, and `std.sys.Clock.Test` would also skip the wait in `jose.KeySet.Remote` for a fetch still in flight.
