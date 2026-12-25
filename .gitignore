@@ -17,3 +17,6 @@ flake.lock
 
 # IDE
 .idea/
+
+# Local Agent Skills
+/.kiro/skills
