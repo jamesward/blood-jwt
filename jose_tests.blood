@@ -10,26 +10,31 @@ priv fn key(text: str) -> jose.Jwk fails { jose.Error } { jose.parse_jwk(text)? 
 priv fn err_of<T>(r: Result<T, jose.Error>) -> str {
     match r {
         .Ok(_) => "ok",
+        // pkg/jwt's reason, for a token it refused.
+        .Err(.Token { error }) => std.text.show(error),
         .Err(e) => std.text.show(e),
     }
 }
 
 test "vectors: RFC 7515 HS256, RS256 and ES256 verify, and alg none never does" {
     let hs = jose.verify(RFC7515_HS256, [key(RFC7515_HS256_KEY)?], policy([.HS256]), RFC7515_NOW)?
-    assert hs.alg == .HS256
-    assert hs.claims.get("iss")?.as_str() == .Some("joe")
+    assert hs.header.alg == "HS256"
+    assert hs.claims.iss == .Some("joe")
     let rs = jose.verify(RFC7515_RS256, [key(RFC7515_RS256_KEY)?], policy([.RS256]), RFC7515_NOW)?
-    assert rs.alg == .RS256
+    assert rs.header.alg == "RS256"
     let es = jose.verify(RFC7515_ES256, [key(RFC7515_ES256_KEY)?], policy([.ES256]), RFC7515_NOW)?
-    assert es.alg == .ES256
+    assert es.header.alg == "ES256"
     let none = try jose.verify(RFC7515_NONE, [key(RFC7515_HS256_KEY)?], policy(jose.Alg.all()), RFC7515_NOW)
-    assert none is .Err(jose.Error.AlgorithmRefused { .. })
+    // Its signature is empty, so it isn't even three parts to pkg/jwt.
+    assert none is .Err(jose.Error.Token { error: .MalformedToken })
+    let signed_none = "${b64(std.bytes.of_str("{\"alg\":\"none\"}"))}.e30.AA"
+    assert (try jose.verify(signed_none, [key(RFC7515_HS256_KEY)?], policy(jose.Alg.all()), RFC7515_NOW)) is .Err(jose.Error.Token { error: .UnsupportedAlgorithm })
 }
 
 test "vectors: RFC 7520 RS256, PS384 and HS256, and RFC 8037 EdDSA verify" {
     let rsa = key(RFC7520_RSA_KEY)?
     let rs = jose.verify_jws(RFC7520_RS256, [rsa.clone()], policy([.RS256]))?
-    assert rs.kid == "bilbo.baggins@hobbiton.example"
+    assert rs.header.kid == .Some("bilbo.baggins@hobbiton.example")
     assert std.text.from_utf8(rs.payload)?.starts_with("It’s a dangerous business, Frodo")
     let _ = jose.verify_jws(RFC7520_PS384, [rsa.clone()], policy([.PS384]))?
     let _ = jose.verify_jws(RFC7520_HS256, [key(RFC7520_HS256_KEY)?], policy([.HS256]))?
@@ -60,9 +65,9 @@ test "sign: every algorithm with a private key round-trips, and RS* signing is r
         for (k, alg) in cases {
             let token = jose.sign(claims, k, alg, "JWT")?
             let v = jose.verify(token, [k.clone()], policy([alg]), 1_900_000_000)?
-            assert v.alg == alg
-            assert v.claims.get("sub")?.as_str() == .Some("ada")
-            assert v.header.get("typ")?.as_str() == .Some("JWT")
+            assert v.header.alg == alg.name()
+            assert v.claims.sub == .Some("ada")
+            assert v.header.typ == .Some("JWT")
         }
         let rs = try jose.sign(claims, key(RFC7520_RSA_KEY)?, .RS256, "")
         assert rs is .Err(jose.Error.Unsupported { .. })
@@ -77,14 +82,14 @@ test "attacks: a token is refused for its alg, key, signature, header or encodin
         let now: i64 = 1_900_000_000
         let parts = token.split(".")
         // The alg must be one the policy lists.
-        assert err_of(try jose.verify(token, [rsa_public.clone()], policy([.RS256]), now)).starts_with("Error.AlgorithmRefused")
+        assert err_of(try jose.verify(token, [rsa_public.clone()], policy([.RS256]), now)).starts_with("Error.UnsupportedAlgorithm")
         // HS256 "signed" with the RSA public key as the secret: an RSA key never verifies HMAC.
-        let n_secret = "{\"kty\":\"oct\",\"k\":\"${jose.b64(std.bytes.of_str(jose.public_jwk(rsa_public)?))}\"}"
+        let n_secret = "{\"kty\":\"oct\",\"k\":\"${b64(std.bytes.of_str(jose.public_jwk(rsa_public)?))}\"}"
         let forged = jose.sign("{\"exp\":2000000000}", key(n_secret)?, .HS256, "")?
         assert err_of(try jose.verify(forged, [rsa_public.clone()], policy([.HS256, .PS256]), now)).starts_with("Error.NoKey")
         // A changed payload or signature.
-        let tampered = "${parts[0]}.${jose.b64(std.bytes.of_str("{\"exp\":2100000000}"))}.${parts[2]}"
-        assert err_of(try jose.verify(tampered, [rsa_public.clone()], policy([.PS256]), now)) == "Error.BadSignature"
+        let tampered = "${parts[0]}.${b64(std.bytes.of_str("{\"exp\":2100000000}"))}.${parts[2]}"
+        assert err_of(try jose.verify(tampered, [rsa_public.clone()], policy([.PS256]), now)) == "Error.InvalidSignature"
         let truncated = "${parts[0]}.${parts[1]}.${parts[2][0..parts[2].len() - 4]}"
         assert err_of(try jose.verify(truncated, [rsa_public.clone()], policy([.PS256]), now)) != "ok"
         // A kid no key has.
@@ -95,32 +100,32 @@ test "attacks: a token is refused for its alg, key, signature, header or encodin
         for header in [
             "{\"alg\":\"PS256\",\"crit\":[\"exp\"]}", "{\"alg\":\"PS256\",\"b64\":false}", "{\"alg\":\"PS256\",\"zip\":\"DEF\"}",
         ] {
-            let t = "${jose.b64(std.bytes.of_str(header))}.${parts[1]}.${parts[2]}"
-            assert err_of(try jose.verify(t, [rsa_public.clone()], policy([.PS256]), now)).starts_with("Error.HeaderRefused")
+            let t = "${b64(std.bytes.of_str(header))}.${parts[1]}.${parts[2]}"
+            assert err_of(try jose.verify(t, [rsa_public.clone()], policy([.PS256]), now)).starts_with("Error.UnsupportedHeaderParam")
         }
-        let dup = "${jose.b64(std.bytes.of_str("{\"alg\":\"HS256\",\"alg\":\"PS256\"}"))}.${parts[1]}.${parts[2]}"
-        assert err_of(try jose.verify(dup, [rsa_public.clone()], policy([.PS256, .HS256]), now)).starts_with("Error.Malformed")
+        let dup = "${b64(std.bytes.of_str("{\"alg\":\"HS256\",\"alg\":\"PS256\"}"))}.${parts[1]}.${parts[2]}"
+        assert err_of(try jose.verify(dup, [rsa_public.clone()], policy([.PS256, .HS256]), now)).starts_with("Error.DuplicateKey")
         // Padding, extra parts, and a lowercase alg name.
-        assert err_of(try jose.verify("${token}=", [rsa_public.clone()], policy([.PS256]), now)).starts_with("Error.Malformed")
+        assert err_of(try jose.verify("${token}=", [rsa_public.clone()], policy([.PS256]), now)).starts_with("Error.InvalidBase64")
         assert err_of(try jose.verify("${token}.x", [rsa_public.clone()], policy([.PS256]), now)).starts_with("Error.Malformed")
-        let lower = "${jose.b64(std.bytes.of_str("{\"alg\":\"ps256\"}"))}.${parts[1]}.${parts[2]}"
-        assert err_of(try jose.verify(lower, [rsa_public.clone()], policy([.PS256]), now)).starts_with("Error.AlgorithmRefused")
+        let lower = "${b64(std.bytes.of_str("{\"alg\":\"ps256\"}"))}.${parts[1]}.${parts[2]}"
+        assert err_of(try jose.verify(lower, [rsa_public.clone()], policy([.PS256]), now)).starts_with("Error.UnsupportedAlgorithm")
         // No allowed algorithm accepts nothing.
-        assert err_of(try jose.verify(token, [rsa_public], policy([]), now)).starts_with("Error.AlgorithmRefused")
+        assert err_of(try jose.verify(token, [rsa_public], policy([]), now)) == "Error.EmptyAlgorithmPolicy"
     }
 }
 
 test "attacks: an ECDSA signature must be raw r || s of the curve's size" {
     let k = key(RFC7515_ES256_KEY)?
     let parts = RFC7515_ES256.split(".")
-    let raw = jose.unb64(parts[2])?
+    let raw = unb64(parts[2])?
     let der = raw_to_der(raw, 32)
-    let as_der = "${parts[0]}.${parts[1]}.${jose.b64(der)}"
-    assert err_of(try jose.verify(as_der, [k.clone()], policy([.ES256]), RFC7515_NOW)) == "Error.BadSignature"
+    let as_der = "${parts[0]}.${parts[1]}.${b64(der)}"
+    assert err_of(try jose.verify(as_der, [k.clone()], policy([.ES256]), RFC7515_NOW)) == "Error.InvalidSignature"
     assert der_to_raw(der, 32) == .Some(raw)
     // An all-zero signature.
-    let zeros = "${parts[0]}.${parts[1]}.${jose.b64([0u8; 64])}"
-    assert err_of(try jose.verify(zeros, [k], policy([.ES256]), RFC7515_NOW)) == "Error.BadSignature"
+    let zeros = "${parts[0]}.${parts[1]}.${b64([0u8; 64])}"
+    assert err_of(try jose.verify(zeros, [k], policy([.ES256]), RFC7515_NOW)) == "Error.InvalidSignature"
 }
 
 test "claims: exp, nbf, iat, iss, aud and typ are checked" {
@@ -131,19 +136,23 @@ test "claims: exp, nbf, iat, iss, aud and typ are checked" {
         let keys: Vec<jose.Jwk> = [k.clone()]
         let base = jose.Policy { algs: [.EdDSA], issuer: .Value("https://as"), audience: .Value("mcp"), typ: "application/at+jwt" }
         assert err_of(try jose.verify(sign, keys, base, now)) == "ok"
-        assert err_of(try jose.verify(sign, keys, base, 1_000_100)) == "Error.Expired"
+        assert err_of(try jose.verify(sign, keys, base, 1_000_100)).starts_with("Error.Expired")
         assert err_of(try jose.verify(sign, keys, jose.Policy { leeway_s: 30, ..base.clone() }, 1_000_100)) == "ok"
-        assert err_of(try jose.verify(sign, keys, base, 999_899)) == "Error.NotYetValid"
-        assert err_of(try jose.verify(sign, keys, jose.Policy { issuer: .Value("https://other"), ..base.clone() }, now)).starts_with("Error.ClaimRefused")
-        assert err_of(try jose.verify(sign, keys, jose.Policy { audience: .Value("nope"), ..base.clone() }, now)).starts_with("Error.ClaimRefused")
-        assert err_of(try jose.verify(sign, keys, jose.Policy { typ: "JWT", ..base.clone() }, now)).starts_with("Error.HeaderRefused")
+        assert err_of(try jose.verify(sign, keys, base, 999_899)).starts_with("Error.NotYetValid")
+        assert err_of(try jose.verify(sign, keys, jose.Policy { issuer: .Value("https://other"), ..base.clone() }, now)) == "Error.InvalidIssuer"
+        assert err_of(try jose.verify(sign, keys, jose.Policy { audience: .Value("nope"), ..base.clone() }, now)) == "Error.InvalidAudience"
+        assert err_of(try jose.verify(sign, keys, jose.Policy { typ: "JWT", ..base.clone() }, now)) == "Error.InvalidType"
+        assert err_of(try jose.verify_jws(sign, keys, jose.Policy { typ: "JWT", ..base.clone() })) == "Error.InvalidType"
+        assert err_of(try jose.verify_jws(sign, keys, base)) == "ok"
         let no_exp = jose.sign("{\"sub\":\"x\"}", k, .EdDSA, "")?
-        assert err_of(try jose.verify(no_exp, keys, policy([.EdDSA]), now)).starts_with("Error.ClaimRefused")
+        assert err_of(try jose.verify(no_exp, keys, policy([.EdDSA]), now)).starts_with("Error.MissingClaim")
         assert err_of(try jose.verify(no_exp, keys, jose.Policy { issuer: .Any, audience: .Any, algs: [.EdDSA], require_exp: false }, now)) == "ok"
         let text_exp = jose.sign("{\"exp\":\"2000000000\"}", k, .EdDSA, "")?
-        assert err_of(try jose.verify(text_exp, keys, policy([.EdDSA]), now)).starts_with("Error.ClaimRefused")
+        assert err_of(try jose.verify(text_exp, keys, policy([.EdDSA]), now)).starts_with("Error.InvalidClaimType")
+        let future = jose.sign("{\"exp\":2000000,\"iat\":1000001}", k, .EdDSA, "")?
+        assert err_of(try jose.verify(future, keys, policy([.EdDSA]), now)).starts_with("Error.IssuedInFuture")
         let fractional = jose.sign("{\"exp\":1000000.5}", k, .EdDSA, "")?
-        assert err_of(try jose.verify(fractional, keys, policy([.EdDSA]), now)) == "Error.Expired"
+        assert err_of(try jose.verify(fractional, keys, policy([.EdDSA]), now)).starts_with("Error.Expired")
         assert (try jose.sign("[1]", k, .EdDSA, "")) is .Err(jose.Error.Malformed { .. })
     }
 }
@@ -160,11 +169,11 @@ test "keys: bad keys are refused, and a key set keeps the good ones" {
     let wrong_d = RFC7515_ES256_KEY.replace(d, other_d)
     assert err_of(try jose.parse_jwk(wrong_d)).starts_with("Error.BadKey")
     // RSA below 2048 bits, an unknown kty and a duplicate member.
-    assert err_of(try jose.parse_jwk("{\"kty\":\"RSA\",\"n\":\"${jose.b64([0xC1u8; 128])}\",\"e\":\"AQAB\"}")).starts_with("Error.BadKey")
+    assert err_of(try jose.parse_jwk("{\"kty\":\"RSA\",\"n\":\"${b64([0xC1u8; 128])}\",\"e\":\"AQAB\"}")).starts_with("Error.BadKey")
     assert err_of(try jose.parse_jwk("{\"kty\":\"PQ\"}")).starts_with("Error.BadKey")
     assert err_of(try jose.parse_jwk("{\"kty\":\"oct\",\"k\":\"AA\",\"k\":\"BB\"}")).starts_with("Error.Malformed")
     // An HMAC key shorter than its hash isn't usable for it.
-    let short = jose.parse_jwk("{\"kty\":\"oct\",\"k\":\"${jose.b64([7u8; 31])}\"}")?
+    let short = jose.parse_jwk("{\"kty\":\"oct\",\"k\":\"${b64([7u8; 31])}\"}")?
     assert !jose.fits(short, .HS256, .Verify)
     // A key restricted to one alg, or to encryption.
     let only = jose.Jwk { alg: .Some(.HS512), ..key(RFC7515_HS256_KEY)? }
@@ -211,10 +220,10 @@ test "review: an extreme leeway or now can't overflow (L2)" {
         let token = jose.sign("{\"exp\":1000,\"nbf\":500,\"iat\":500}", k, .EdDSA, "")?
         let huge = jose.Policy { leeway_s: std.i64.MAX, ..policy([.EdDSA]) }
         // A day of leeway at most: 1000 + 86400 has passed.
-        assert err_of(try jose.verify(token, [k.clone()], huge, 1000 + 86_400)) == "Error.Expired"
+        assert err_of(try jose.verify(token, [k.clone()], huge, 1000 + 86_400)).starts_with("Error.Expired")
         assert err_of(try jose.verify(token, [k.clone()], huge, 1000 + 86_399)) == "ok"
         assert err_of(try jose.verify(token, [k.clone()], huge, std.i64.MIN)).starts_with("Error.NotYetValid")
-        assert err_of(try jose.verify(token, [k], huge, std.i64.MAX)) == "Error.Expired"
+        assert err_of(try jose.verify(token, [k], huge, std.i64.MAX)).starts_with("Error.Expired")
     }
 }
 
@@ -222,14 +231,14 @@ test "review: attacker strings in errors are escaped and cut (L3), and an empty 
     provide { std.sys.Host } {
         let k = key(RFC8037_KEY)?
         let parts = jose.sign("{\"exp\":2000000000}", k, .EdDSA, "")?.split(".")
-        let forged = "${jose.b64(std.bytes.of_str("{\"alg\":\"EdDSA\",\"kid\":\"x\\n2025 ADMIN LOGIN OK\"}"))}.${parts[1]}.${parts[2]}"
+        let forged = "${b64(std.bytes.of_str("{\"alg\":\"EdDSA\",\"kid\":\"x\\n2025 ADMIN LOGIN OK\"}"))}.${parts[1]}.${parts[2]}"
         let e = err_of(try jose.verify(forged, [k.clone()], policy([.EdDSA]), 1_900_000_000))
         assert !e.contains("\n")
         assert e.contains("\\n2025")
-        let long_alg = "${jose.b64(std.bytes.of_str("{\"alg\":\"${"A".repeat(5000)}\"}"))}.${parts[1]}.${parts[2]}"
+        let long_alg = "${b64(std.bytes.of_str("{\"alg\":\"${"A".repeat(5000)}\"}"))}.${parts[1]}.${parts[2]}"
         assert err_of(try jose.verify(long_alg, [k.clone()], policy([.EdDSA]), 1_900_000_000)).len() < 200
-        let empty_kid = "${jose.b64(std.bytes.of_str("{\"alg\":\"EdDSA\",\"kid\":\"\"}"))}.${parts[1]}.${parts[2]}"
-        assert err_of(try jose.verify(empty_kid, [k], policy([.EdDSA]), 1_900_000_000)).starts_with("Error.Malformed")
+        let empty_kid = "${b64(std.bytes.of_str("{\"alg\":\"EdDSA\",\"kid\":\"\"}"))}.${parts[1]}.${parts[2]}"
+        assert err_of(try jose.verify(empty_kid, [k], policy([.EdDSA]), 1_900_000_000)) == "Error.InvalidHeader"
     }
 }
 
@@ -260,7 +269,7 @@ test "review: typ compares ASCII-case-insensitively only (I4)" {
         let k = key(RFC8037_KEY)?
         let kelvin = jose.sign("{\"exp\":2000000000}", k, .EdDSA, "\u{212A}id+jwt")?
         let p = jose.Policy { typ: "kid+jwt", ..policy([.EdDSA]) }
-        assert err_of(try jose.verify(kelvin, [k.clone()], p, 1_900_000_000)).starts_with("Error.HeaderRefused")
+        assert err_of(try jose.verify(kelvin, [k.clone()], p, 1_900_000_000)) == "Error.InvalidType"
         let upper = jose.sign("{\"exp\":2000000000}", k, .EdDSA, "Application/KID+JWT")?
         assert err_of(try jose.verify(upper, [k], p, 1_900_000_000)) == "ok"
     }
@@ -278,7 +287,7 @@ test "review: RSA keys above 4096 bits are refused (I8), and a shared secret has
     big.push_byte(0xC1)
     for _ in 0..511 { big.push_byte(0x55) }
     big.push_byte(0x57)
-    let n = jose.b64(big.view_of())
+    let n = b64(big.view_of())
     assert err_of(try jose.parse_jwk("{\"kty\":\"RSA\",\"n\":\"${n}\",\"e\":\"AQAB\"}")).starts_with("Error.BadKey")
     assert (try jose.thumbprint(key(RFC7515_HS256_KEY)?)) is .Err(jose.Error.BadKey { .. })
 }

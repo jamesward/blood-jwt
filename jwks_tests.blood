@@ -68,14 +68,14 @@ test "jwks: keys are fetched once, refetched for a rotated kid, and rate-limited
             let source = jose.JwksSource { url: url.clone(), allow_http: true, allow_private: true, min_refresh_s: 0 }
             let r = provide { jose.KeySet.Remote(source) } {
                 try {
-                    let a = jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?.kid
-                    let b = jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?.kid
+                    let a = jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?.header.kid ?? ""
+                    let b = jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?.header.kid ?? ""
                     let after_one = hits(state)
                     // The issuer rotates to k2: a token naming it makes the set be fetched again,
                     // once the one-second floor on refreshes has passed.
                     serve(state, published([("k2", OTHER_ED25519)])?, 200)
                     std.sys.Clock.sleep(std.time.millis(1100))
-                    let c = jose.verify_remote(signed("k2", OTHER_ED25519)?, policy, 1_900_000_000)?.kid
+                    let c = jose.verify_remote(signed("k2", OTHER_ED25519)?, policy, 1_900_000_000)?.header.kid ?? ""
                     let after_rotation = hits(state)
                     // A kid nobody has fetches once more, then still fails.
                     std.sys.Clock.sleep(std.time.millis(1100))
@@ -125,7 +125,7 @@ test "jwks: refreshes are rate-limited, and a failed one keeps the old keys" {
                 try {
                     let _ = jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?
                     serve(state, "oops", 500)
-                    jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?.kid
+                    jose.verify_remote(signed("k1", RFC8037_KEY)?, policy, 1_900_000_000)?.header.kid ?? ""
                 }
             }
             (r, kept)
@@ -266,12 +266,11 @@ test "jwks review L3: a header verification refuses never reaches the key set" {
         ]
         provide { jose.KeySet.Static([]) } {
             for h in headers {
-                let t = "${jose.b64(std.bytes.of_str(h))}.${parts[1]}.${parts[2]}"
+                let t = "${b64(std.bytes.of_str(h))}.${parts[1]}.${parts[2]}"
                 let e = err_of(try jose.verify_remote(t, any_policy(), 1_900_000_000))
                 // NoKey would mean the key set was asked.
                 assert !e.starts_with("Error.NoKey")
             }
         }
-        assert (try jose.peek_kid("${jose.b64(std.bytes.of_str("{\"alg\":\"EdDSA\",\"kid\":\"a\",\"kid\":\"b\"}"))}.x.y")).is_err()
     }
 }

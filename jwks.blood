@@ -178,40 +178,11 @@ pub fn jose.fetch_jwks(source: jose.JwksSource) -> Vec<jose.Jwk> needs { http.Tl
     jose.parse_jwks(text)?
 }
 
-/// The `kid` a token's header names, without verifying anything: only for choosing keys. The
-/// header gets the checks `jose.verify_jws` gives it (one JSON object, no duplicate members, a
-/// non-empty string `kid` when present), so a header verification would refuse never makes the
-/// key set refresh.
-pub fn jose.peek_kid(token: str) -> str fails { jose.Error } {
-    let (_, kid) = jose.peek_header(token, jose.Alg.all())?
-    kid
-}
-
-/// The header's `alg` (one of `algs`) and `kid`, checked as `jose.verify_jws` checks them.
-priv fn jose.peek_header(token: str, algs: Vec<jose.Alg>) -> (jose.Alg, str) fails { jose.Error } {
-    let dot = (try token.find(".")).ok() ?? fail jose.Error.Malformed { detail: "a compact JWS has three parts" }
-    let header = json_object(jose.unb64(token[0..dot])?, "header")?
-    let alg_name = (header.get_view("alg") ?? std.json.Value.Null).as_str() ?? fail jose.Error.Malformed { detail: "the header has no alg" }
-    let alg = jose.Alg.parse(alg_name) ?? fail jose.Error.AlgorithmRefused { alg: shown(alg_name) }
-    if !algs.contains(alg) { fail jose.Error.AlgorithmRefused { alg: shown(alg_name) } }
-    let kid = match header.get_view("kid") {
-        .Some(k) => {
-            let id = k.as_str() ?? fail jose.Error.Malformed { detail: "kid must be a string" }
-            if id.is_empty() { fail jose.Error.Malformed { detail: "kid must not be empty" } }
-            id
-        },
-        .None => "",
-    }
-    (alg, kid)
-}
-
 /// `jose.verify` with the keys `jose.KeySet` holds for the token's `kid`. A token whose header
 /// `jose.verify` would refuse (an `alg` outside `policy.algs`, say) is refused before the key
 /// set is asked, so it can't make the set refresh.
-pub fn jose.verify_remote(token: str, policy: jose.Policy, now: i64) -> jose.Verified needs { jose.KeySet } fails { jose.Error } {
-    if token.len() > policy.max_len { fail jose.Error.Malformed { detail: "the token is longer than ${policy.max_len} bytes" } }
-    if policy.algs.is_empty() { fail jose.Error.AlgorithmRefused { alg: "(no algorithm is allowed)" } }
-    let (_, kid) = jose.peek_header(token, policy.algs)?
-    let keys = jose.KeySet.keys(kid)?
+pub fn jose.verify_remote(token: str, policy: jose.Policy, now: i64) -> jwt.RawToken needs { jose.KeySet } fails { jose.Error } {
+    let (header, _) = accepted_header(token, policy)?
+    let keys = jose.KeySet.keys(header.kid ?? "")?
     jose.verify(token, keys, policy, now)?
 }

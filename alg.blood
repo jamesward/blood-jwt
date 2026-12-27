@@ -78,24 +78,16 @@ pub fn jose.Alg.hash(a: jose.Alg) -> tls.HashAlg {
 /// Why a token, key or key set was refused.
 @derive(std.Show)
 pub enum jose.Error {
-    /// Not a well-formed JWS, JWK or JWK Set.
-    Malformed { detail: str }
-    /// The header's `alg` is unknown, or not one the caller allows.
-    AlgorithmRefused { alg: str }
-    /// The header asks for something this library refuses: a `crit` extension, an unencoded
-    /// payload (`b64`), compression (`zip`), or a `typ` the caller didn't ask for.
-    HeaderRefused { detail: str }
-    /// No key fits the token: none with its `kid`, or none usable with its `alg`.
+    /// The token was refused, and `pkg/jwt`'s reason: `.Expired`, `.InvalidSignature`,
+    /// `.InvalidAudience`, `.UnsupportedAlgorithm` (the policy doesn't list it) and so on.
+    Token { error: jwt.Error }
+    /// No key fits the token (none with its `kid`, or none usable with its `alg`), or the key set
+    /// couldn't be fetched.
     NoKey { detail: str }
-    /// The signature doesn't verify.
-    BadSignature
+    /// Not a well-formed JWK or JWK Set, or claims to sign that aren't a JSON object.
+    Malformed { detail: str }
     /// A key is unusable: the wrong size, not on its curve, or missing a part.
     BadKey { detail: str }
-    /// The token expired (`exp`), or isn't valid yet (`nbf`, `iat`).
-    Expired
-    NotYetValid
-    /// A claim is missing or doesn't match what the caller requires.
-    ClaimRefused { claim: str, detail: str }
     /// Something this library can't do (for example, signing with RS256).
     Unsupported { detail: str }
 }

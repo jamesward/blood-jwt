@@ -10,13 +10,14 @@ Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file rec
 
 - `alg.blood`: `jose.Alg` and `jose.Error`.
 - `key.blood`: JWKs and JWK Sets: parsing with checks, public export, RFC 7638 thumbprints, strict base64url, duplicate-member refusal.
-- `jws.blood`: compact JWS signing and verification, JWT claim checks, ECDSA `r || s` / DER conversion.
+- `jws.blood`: signing, verification over `pkg/jwt` (`jwt.verify_with`, which reads the token and checks its header and claims), choosing keys, ECDSA `r || s` / DER conversion.
 - `jwks.blood`: `jose.KeySet` (`Static`, `Remote` with caching and rotation), `fetch_jwks`, `verify_remote`.
 - `vectors.blood`: RFC test vectors, generated from the RFC text (don't retype them).
 - `*_tests.blood`: unit tests; `interop_tests.blood` runs panva/jose in Docker and returns early without a daemon.
 
 ## Rules
 
+- This library only adds to Blood's `pkg/jwt`. What `pkg/jwt` does (parsing tokens, header and claim checks) stays there; when it gains something this library has, drop it here.
 - This is security code. Every check that refuses a token or key has a test that proves the refusal. Prefer refusing to guessing.
 - Never use key material from a token header (`jwk`, `jku`, `x5u`, `x5c`). Keys come from the caller.
 - A JWK is checked when parsed: RSA size and exponent, EC point on its curve, private parts matching public ones.

@@ -104,7 +104,7 @@ pub fn jose.jwk_of(v: std.json.Value) -> jose.Jwk fails { jose.Error } {
     let alg: Option<jose.Alg> = if alg_name.is_empty() {
         .None
     } else {
-        .Some(jose.Alg.parse(alg_name) ?? fail jose.Error.AlgorithmRefused { alg: shown(alg_name) })
+        .Some(jose.Alg.parse(alg_name) ?? fail jose.Error.BadKey { detail: "unsupported alg ${shown(alg_name)}" })
     }
     let usage = jose.opt_str(v, "use")?
     let ops: Vec<str> = []
@@ -296,13 +296,13 @@ priv fn jose.fixed48(b: [u8]) -> [u8; 48] {
 }
 
 /// `b` as unpadded base64url.
-pub fn jose.b64(b: [u8]) -> str { std.enc.base64_str(b, .UrlNoPad) }
+priv fn jose.b64(b: [u8]) -> str { std.enc.base64_str(b, .UrlNoPad) }
 
 priv fn jose.b64_json(b: [u8]) -> str { "\"${jose.b64(b)}\"" }
 
 /// Strict unpadded base64url (RFC 7515 §2): no padding, whitespace or other alphabet, and
 /// unused trailing bits zero.
-pub fn jose.unb64(s: str) -> Vec<u8> fails { jose.Error } {
+priv fn jose.unb64(s: str) -> Vec<u8> fails { jose.Error } {
     std.enc.base64_decode_vec(std.bytes.of_str(s).view_of(), .UrlNoPad) catch {
         std.Malformed { .. } => fail malformed("not unpadded base64url"),
     }
@@ -325,7 +325,7 @@ priv fn jose.b64_member(v: std.json.Value, name: str) -> Vec<u8> fails { jose.Er
 
 /// Fails when object `v` has a member name twice: a parser that picks the other copy would
 /// read another key or claim than this one (RFC 7515 §5.2, RFC 8725 §3.1).
-pub fn jose.no_duplicate_members(v: std.json.Value, what: str) fails { jose.Error } {
+priv fn jose.no_duplicate_members(v: std.json.Value, what: str) fails { jose.Error } {
     let std.json.Value.Object { keys, .. } = v else { return }
     let seen: Set<str> = Set.new()
     for i in 0..keys.len() {

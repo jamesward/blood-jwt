@@ -78,7 +78,7 @@ test "interop: every token panva/jose mints verifies here" {
         let verified: Vec<str> = []
         for i in 0..tokens.len() {
             let t = tokens.at(i)?.as_str() ?? ""
-            let alg = jose.Alg.parse(jose.peek_kid(t)?) ?? return assert false
+            let alg = jose.Alg.parse(jwt.peek_raw_header_with(t)?.alg) ?? return assert false
             let policy = if alg is .HS256 {
                 jose.Policy { issuer: .Any, audience: .Any, algs: [alg] }
             } else {
@@ -87,7 +87,7 @@ test "interop: every token panva/jose mints verifies here" {
             let all: Vec<jose.Jwk> = keys.clone()
             all.push(hs.clone())
             let r = jose.verify(t, all, policy, 1_950_000_000)?
-            verified.push("${alg.name()} ${r.claims.get("sub")?.as_str() ?? ""}")
+            verified.push("${alg.name()} ${r.claims.sub ?? ""}")
         }
         assert verified == ["RS256 ada", "RS384 ada", "RS512 ada", "PS256 ada", "PS384 ada", "PS512 ada", "ES256 ada", "ES384 ada", "EdDSA ada", "HS256 ada"]
     }

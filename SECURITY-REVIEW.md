@@ -235,6 +235,12 @@ and hygiene issues.
 
 ---
 
+## Since this review
+
+Token parsing and the header and claim checks reviewed above are now Blood's `pkg/jwt`, called through
+`jwt.verify_with`, with the same policy (`jose.Policy`) and the review's tests still in place. That
+change hasn't had an independent review.
+
 ## Resolution
 
 Fixed in the commit after this review; each fix has a test named `review: ...` in

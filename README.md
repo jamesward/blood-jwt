@@ -1,13 +1,17 @@
 # blood-jwt
 
-JSON Web Tokens for [Blood](https://github.com/anomalyco/blood): JWS signing and verification,
-JWKs and JWK Sets, and remote key sets with rotation. Package and namespace `jose`.
+What Blood's own [`pkg/jwt`](https://github.com/anomalyco/blood/tree/main/pkg/jwt) leaves out of
+JSON Web Tokens: RSA and ECDSA signatures, JWKs and JWK Sets, and remote key sets with rotation.
+Package and namespace `jose`.
 
 > Blood is pre-alpha, and so is this library. Its cryptography comes from Blood's `pkg/tls` and
 > `std.crypto`, which are unaudited. Don't rely on it in production yet.
 
-Blood ships `pkg/jwt`, which covers HMAC and EdDSA only. Identity providers sign access tokens
-with RSA or ECDSA and publish their keys as a JWK Set, which is what this library adds.
+`pkg/jwt` signs and verifies with HMAC and Ed25519 keys, and has a hook for other algorithms. Identity
+providers sign access tokens with RSA or ECDSA and publish their keys as a JWK Set. This library
+adds those through the hook, so `pkg/jwt` still reads every token and checks its header and
+claims, and a verified token is a `jwt.RawToken`. If you hold an HMAC or Ed25519 key yourself and
+need no JWKs, use `pkg/jwt` alone.
 
 | Algorithm | Verify | Sign |
 |---|---|---|
@@ -33,34 +37,35 @@ let policy = jose.Policy {
     typ: "at+jwt",
 }
 let verified = jose.verify(token, keys, policy, now_s)?
-let subject = verified.claims.get("sub")?.as_str()
+let subject = verified.claims.sub
 ```
 
 `algs`, `issuer` and `audience` are required. Writing `.Any` for `issuer` or `audience` skips
 that check, and it should be a deliberate choice: without an audience check, a token the same
 issuer minted for another service verifies here (RFC 8725 §3.9). Set `typ` too where the issuer
 types its tokens (`at+jwt` for OAuth access tokens, RFC 9068), so a token of another kind
-can't pass for an access token.
+can't pass for an access token. `verified.claims` holds the registered claims; read the others from
+`verified.payload_json`.
 
 `jose.verify` checks, in order:
 
-- The token is at most `policy.max_len` bytes (16 KiB) and has three strictly base64url parts.
-- The header is a JSON object without duplicate members, its `alg` is one `policy.algs` lists
-  exactly, and it asks for nothing unsupported (`crit`, `b64`, `zip`, `enc` are refused). When
-  `policy.typ` is set, `typ` must match.
+- The token is at most `policy.max_len` bytes (16 KiB), and its header is one `pkg/jwt` accepts:
+  strict base64url and JSON, no duplicate members, nothing unsupported (`crit`, `b64`, `zip`,
+  `enc`). Its `alg` is one `policy.algs` lists exactly.
 - A key verifies the signature. With a `kid` (which must not be empty), only keys with that
   `kid` are tried. A key must fit the algorithm: HMAC only with `oct` keys at least as long as
   the hash, RSA only with RSA keys, each curve only with its own algorithm, and the JWK's
   `alg`, `use` and `key_ops` (`verify`) must allow it. Keys named in the header (`jwk`, `jku`,
   `x5u`, `x5c`) are never used. At most 8 keys are tried per token, so put a `kid` on your
   keys when a set holds more.
-- Only then are the claims decoded: a JSON object without duplicate members, with `exp`
-  (required unless `require_exp: false`), `nbf` and `iat` checked against `now` with
-  `leeway_s` (at most a day), and `iss` and `aud`. A token whose `iat` is in the future is
-  refused, which is stricter than RFC 7519.
+- When `policy.typ` is set, `typ` must match.
+- Only then does `pkg/jwt` decode and check the claims: `exp` (required unless
+  `require_exp: false`), `nbf` and `iat` against `now` with `leeway_s` (at most a day), `iss` and
+  `aud`. A token whose `iat` is in the future is refused, which is stricter than RFC 7519.
 
-Error messages quote strings from the token escaped and cut to 64 bytes, so they're safe to
-log.
+A refused token fails `jose.Error.Token { error }`, with `pkg/jwt`'s reason in `error`; `.NoKey`
+means no key fits it. Error messages quote a token's strings escaped and cut to 64 bytes, so they're
+safe to log.
 
 `jose.verify_jws` checks the signature and header alone, for payloads that aren't JWTs.
 
@@ -122,8 +127,8 @@ layer, so provide it once, around the server.
   finding was resolved.
 - ECDSA signatures are malleable: `(r, n - s)` verifies as well as `(r, s)`. Don't key a
   replay cache on the signature or the token text; use `jti`.
-- JSON strings with unpaired UTF-16 surrogates read as U+FFFD, so two such `kid` or `iss`
-  values that differ elsewhere compare equal here.
+- In a JWK, strings with unpaired UTF-16 surrogates read as U+FFFD, so two such `kid`s compare
+  equal. In a token they're refused.
 - An Ed25519 public key of small order is accepted when read, but never verifies anything.
 
 ## Testing

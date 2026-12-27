@@ -1,5 +1,6 @@
-/// JWS Compact Serialization (RFC 7515) and JWT claims (RFC 7519, RFC 8725): signing tokens,
-/// and verifying them against a key set and a policy.
+/// Signing and verifying with a JWK, on top of Blood's `pkg/jwt`: that reads the token and checks
+/// its header and claims (RFC 7515, RFC 7519, RFC 8725); the RSA and ECDSA signatures, choosing a
+/// key from a set, and payloads that aren't JWTs are here.
 namespace jose
 
 /// What a token must satisfy to verify.
@@ -27,22 +28,8 @@ pub struct jose.Policy {
 
 /// A JWS whose signature verified.
 pub struct jose.Jws {
-    pub alg: jose.Alg
-    /// The `kid` of the key that verified it, or `""`.
-    pub kid: str
-    /// The protected header, as a JSON object.
-    pub header: std.json.Value
+    pub header: jwt.RawHeader
     pub payload: Vec<u8>
-}
-
-/// A verified token.
-pub struct jose.Verified {
-    pub alg: jose.Alg
-    /// The `kid` of the key that verified it, or `""`.
-    pub kid: str
-    /// The protected header and the claims, as JSON objects.
-    pub header: std.json.Value
-    pub claims: std.json.Value
 }
 
 /// Signs `claims` (a JSON object as text) with `key` and algorithm `alg`, with header
@@ -65,9 +52,9 @@ pub fn jose.sign_jws(payload: [u8], key: jose.Jwk, alg: jose.Alg, typ: str) -> s
     if !typ.is_empty() { header.push(",\"typ\":${std.json.encode(typ)}") }
     if !key.kid.is_empty() { header.push(",\"kid\":${std.json.encode(key.kid)}") }
     header.push("}")
-    let input = "${jose.b64(std.bytes.of_str(header))}.${jose.b64(payload)}"
+    let input = "${b64(std.bytes.of_str(header))}.${b64(payload)}"
     let sig = jose.signature(std.bytes.of_str(input), key.material, alg)?
-    "${input}.${jose.b64(sig)}"
+    "${input}.${b64(sig)}"
 }
 
 /// The signature of `input` under `alg` with private material `m`.
@@ -98,7 +85,7 @@ priv fn jose.signature(input: [u8], m: jose.KeyMaterial, alg: jose.Alg) -> Vec<u
                     (sig, 48u64)
                 },
             }
-            jose.der_to_raw(der, size) ?? fail jose.Error.BadSignature
+            jose.der_to_raw(der, size) ?? fail jose.Error.BadKey { detail: "signing with the EC key failed" }
         },
         .Ed25519 { d, .. } => {
             let seed = d ?? fail jose.Error.BadKey { detail: "the Ed25519 key has no private part" }
@@ -122,7 +109,7 @@ priv fn jose.signature(input: [u8], m: jose.KeyMaterial, alg: jose.Alg) -> Vec<u
             tls.ServerKey.wipe(move k)
             match signed {
                 .Ok(sig) => sig,
-                .Err(_) => fail jose.Error.BadSignature,
+                .Err(_) => fail jose.Error.BadKey { detail: "signing with the RSA key failed" },
             }
         },
     }
@@ -148,153 +135,105 @@ priv fn jose.random32() -> [u8; 32] needs { std.sys.Random } fails { jose.Error 
 }
 
 /// Verifies `token` against `keys` and `policy` at Unix time `now` (seconds): its signature,
-/// then its header and claims. The header's `alg` must be one `policy.algs` lists; the key is
-/// chosen by `kid` when the header names one, and must fit the algorithm. Keys named in the
-/// header (`jwk`, `jku`, `x5u`, `x5c`) are never used.
-pub fn jose.verify(token: str, keys: Vec<jose.Jwk>, policy: jose.Policy, now: i64) -> jose.Verified fails { jose.Error } {
-    let jws = jose.verify_jws(token, keys, policy)?
-    // Only now, with the signature checked, is the payload parsed (RFC 8725 §3.4).
-    let claims = jose.json_object(jws.payload, "claims")?
-    jose.check_claims(claims, policy, now)?
-    jose.Verified { alg: jws.alg, kid: jws.kid, header: jws.header, claims }
+/// then its claims. The header's `alg` must be one `policy.algs` lists; the key is chosen by `kid`
+/// when the header names one, and must fit the algorithm. Keys named in the header (`jwk`, `jku`,
+/// `x5u`, `x5c`) are never used. Claims other than the registered ones are in `payload_json`.
+pub fn jose.verify(token: str, keys: Vec<jose.Jwk>, policy: jose.Policy, now: i64) -> jwt.RawToken fails { jose.Error } {
+    let (header, alg) = jose.accepted_header(token, policy)?
+    let candidates = jose.candidates(keys, header, alg)?
+    jwt.verify_with(token, policy.algs.map { a => a.name() }, policy.validation(now), jwt.MAX_EXTERNAL_SIG_BYTES, { _, input, sig => jose.any_verifies(candidates, alg, input, sig) }) catch {
+        e => fail jose.Error.Token { error: e },
+    }
 }
 
 /// Verifies a compact JWS's signature and header against `keys` and `policy` (its `algs`,
 /// `typ` and `max_len`; claims aren't read), for a payload that isn't a JWT.
 pub fn jose.verify_jws(token: str, keys: Vec<jose.Jwk>, policy: jose.Policy) -> jose.Jws fails { jose.Error } {
-    if policy.algs.is_empty() { fail jose.Error.AlgorithmRefused { alg: "(no algorithm is allowed)" } }
-    if token.len() > policy.max_len { fail malformed("the token is longer than ${policy.max_len} bytes") }
+    let (header, alg) = jose.accepted_header(token, policy)?
+    // pkg/jwt checks `typ` only on a whole JWT.
+    if !policy.typ.is_empty() && jose.media_type(header.typ ?? "") != jose.media_type(policy.typ) { fail jose.Error.Token { error: .InvalidType } }
+    let candidates = jose.candidates(keys, header, alg)?
     let parts = token.split(".")
-    if parts.len() != 3 { fail malformed("a compact JWS has three parts") }
-    let header_bytes = jose.unb64(parts[0])?
-    let header = jose.json_object(header_bytes, "header")?
-    let alg_name = (header.get_view("alg") ?? std.json.Value.Null).as_str() ?? fail malformed("the header has no alg")
-    let alg = jose.Alg.parse(alg_name) ?? fail jose.Error.AlgorithmRefused { alg: shown(alg_name) }
-    if !policy.algs.contains(alg) { fail jose.Error.AlgorithmRefused { alg: shown(alg_name) } }
-    jose.check_header(header, policy)?
-    let kid = match header.get_view("kid") {
-        .Some(k) => {
-            let id = k.as_str() ?? fail malformed("kid must be a string")
-            // An empty kid would read as no kid, and match every key.
-            if id.is_empty() { fail malformed("kid must not be empty") }
-            id
-        },
-        .None => "",
+    let signature = unb64(parts[2])?
+    if !jose.any_verifies(candidates, alg, std.bytes.of_str("${parts[0]}.${parts[1]}"), signature) { fail jose.Error.Token { error: .InvalidSignature } }
+    jose.Jws { header, payload: unb64(parts[1])? }
+}
+
+/// The policy as `pkg/jwt` takes it.
+priv fn jose.Policy.validation(p: jose.Policy, now: i64) -> jwt.Validation {
+    jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.empty(),
+        now,
+        leeway: std.num.clamp(p.leeway_s, 0, MAX_LEEWAY_S).to_u64(),
+        require_exp: p.require_exp,
+        // Stricter than RFC 7519, which doesn't ask for it: a token issued in the future is refused.
+        reject_future_iat: true,
+        issuer: p.issuer.value(),
+        audience: p.audience.value(),
+        required_typ: if p.typ.is_empty() { .None } else { .Some(p.typ.clone()) },
+        limits: p.limits(),
     }
-    let signature = jose.unb64(parts[2])?
-    let input = std.bytes.of_str("${parts[0]}.${parts[1]}")
-    let tried: u64 = 0
-    let verified_kid: Option<str> = for k in keys {
-        if !kid.is_empty() && k.kid != kid { continue }
+}
+
+priv fn jose.Expect.value(e: jose.Expect) -> Option<str> {
+    match e {
+        .Value(v) => .Some(v.clone()),
+        .Any => .None,
+    }
+}
+
+priv fn jose.Policy.limits(p: jose.Policy) -> jwt.Limits {
+    jwt.Limits { max_token_bytes: p.max_len, max_payload_bytes: p.max_len, ..jwt.Limits.default() }
+}
+
+/// The largest leeway honored: a day.
+const MAX_LEEWAY_S: i64 = 86_400
+
+/// The token's header and algorithm, when `policy` allows them. Nothing is verified yet: this is
+/// for choosing keys, and so that a token that can't verify never makes a key set refresh.
+priv fn jose.accepted_header(token: str, policy: jose.Policy) -> (jwt.RawHeader, jose.Alg) fails { jose.Error } {
+    if policy.algs.is_empty() { fail jose.Error.Token { error: .EmptyAlgorithmPolicy } }
+    let header = jwt.peek_raw_header_with(token, policy.limits()) catch {
+        e => fail jose.Error.Token { error: e },
+    }
+    let alg = jose.Alg.parse(header.alg) ?? fail jose.Error.Token { error: .UnsupportedAlgorithm }
+    if !policy.algs.contains(alg) { fail jose.Error.Token { error: .UnsupportedAlgorithm } }
+    // An empty kid would read as no kid, and match every key.
+    if header.kid == .Some("") { fail jose.Error.Token { error: .InvalidHeader } }
+    (header, alg)
+}
+
+/// The keys that may verify a token with `header`: those with its `kid`, when it names one, that
+/// fit `alg`. At most `MAX_KEYS_TRIED`.
+priv fn jose.candidates(keys: Vec<jose.Jwk>, header: jwt.RawHeader, alg: jose.Alg) -> Vec<jose.Jwk> fails { jose.Error } {
+    let out: Vec<jose.Jwk> = []
+    for k in keys {
+        if header.kid is .Some(kid) && k.kid != kid { continue }
         if !jose.fits(k, alg, .Verify) { continue }
-        tried += 1
-        if tried > MAX_KEYS_TRIED { break .None }
-        if jose.signature_ok(input, signature, k.material, alg) { break .Some(k.kid.clone()) }
-    } else { .None }
-    let used = match verified_kid {
-        .Some(id) => id,
-        .None => {
-            if tried == 0 { fail jose.Error.NoKey { detail: if kid.is_empty() { "no key fits ${alg.name()}" } else { "no key ${shown(kid)} fits ${alg.name()}" } } }
-            fail jose.Error.BadSignature
-        },
+        if out.len() == MAX_KEYS_TRIED { break }
+        out.push(k.clone())
     }
-    jose.Jws { alg, kid: used, header, payload: jose.unb64(parts[1])? }
+    if out.is_empty() {
+        fail jose.Error.NoKey { detail: if header.kid is .Some(kid) { "no key ${shown(kid)} fits ${alg.name()}" } else { "no key fits ${alg.name()}" } }
+    }
+    out
 }
 
 /// The most keys one token is checked against, so a token without a `kid` can't make a large
 /// key set cost a signature check per key.
 const MAX_KEYS_TRIED: u64 = 8
 
-priv fn jose.json_object(bytes: [u8], what: str) -> std.json.Value fails { jose.Error } {
-    let text = std.text.from_utf8_slice(bytes) catch {
-        std.Malformed { .. } => fail malformed("the ${what} isn't UTF-8"),
+priv fn jose.any_verifies(keys: Vec<jose.Jwk>, alg: jose.Alg, input: [u8], sig: [u8]) -> bool {
+    for k in keys {
+        if jose.signature_ok(input, sig, k.material, alg) { return true }
     }
-    let v = std.json.Value.parse(text) catch {
-        std.json.Bad { .. } => fail malformed("the ${what} isn't JSON"),
-    }
-    if !v.is_object() { fail malformed("the ${what} must be a JSON object") }
-    no_duplicate_members(v, what)?
-    v
+    false
 }
 
-/// Refuses header members that change how a token is read (RFC 7515 §4.1.11, RFC 7797,
-/// RFC 7516 `zip`), and a `typ` other than the policy's.
-priv fn jose.check_header(h: std.json.Value, policy: jose.Policy) fails { jose.Error } {
-    // No extension is understood, so any `crit` must be refused.
-    if h.get_view("crit").is_some() { fail jose.Error.HeaderRefused { detail: "crit extensions aren't supported" } }
-    if h.get_view("b64").is_some() { fail jose.Error.HeaderRefused { detail: "unencoded payloads (b64) aren't supported" } }
-    if h.get_view("zip").is_some() { fail jose.Error.HeaderRefused { detail: "compressed payloads (zip) aren't supported" } }
-    if h.get_view("enc").is_some() { fail jose.Error.HeaderRefused { detail: "encrypted tokens (JWE) aren't supported" } }
-    if !policy.typ.is_empty() {
-        let typ = (h.get_view("typ") ?? std.json.Value.Null).as_str() ?? fail jose.Error.HeaderRefused { detail: "the header has no typ; ${policy.typ} is required" }
-        if jose.media_type(typ) != jose.media_type(policy.typ) { fail jose.Error.HeaderRefused { detail: "typ ${shown(typ)} isn't ${shown(policy.typ)}" } }
-    }
-}
-
-/// `t` with ASCII letters lower-cased (only those: RFC 7515 §4.1.9 compares media types
-/// ASCII-case-insensitively), without an `application/` prefix.
+/// `t` in lower case (ASCII only) without an `application/` prefix (RFC 7515 §4.1.9).
 priv fn jose.media_type(t: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..t.len() {
-        let b = t.byte(i)
-        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
-    }
-    let l = out.to_str() ?? ""
-    if l.starts_with("application/") { return l[12..l.len()].clone() }
-    l
-}
-
-/// Checks the registered claims RFC 7519 §4.1 defines, as `policy` asks.
-priv fn jose.check_claims(c: std.json.Value, policy: jose.Policy, now: i64) fails { jose.Error } {
-    let leeway = std.num.clamp(policy.leeway_s, 0, MAX_LEEWAY_S)
-    // Saturating: an extreme `now` must not overflow.
-    let early = if now < std.i64.MIN + leeway { std.i64.MIN } else { now - leeway }
-    let late = if now > std.i64.MAX - leeway { std.i64.MAX } else { now + leeway }
-    match jose.numeric_date(c, "exp")? {
-        .Some(exp) => if early >= exp { fail jose.Error.Expired },
-        .None => if policy.require_exp { fail jose.Error.ClaimRefused { claim: "exp", detail: "the token has no exp" } },
-    }
-    if jose.numeric_date(c, "nbf")? is .Some(nbf) {
-        if late < nbf { fail jose.Error.NotYetValid }
-    }
-    // Stricter than RFC 7519, which doesn't require it: a token issued in the future is refused.
-    if jose.numeric_date(c, "iat")? is .Some(iat) {
-        if late < iat { fail jose.Error.NotYetValid }
-    }
-    if policy.issuer is .Value(want) {
-        let iss = (c.get_view("iss") ?? std.json.Value.Null).as_str() ?? fail jose.Error.ClaimRefused { claim: "iss", detail: "the token has no iss" }
-        if iss != want { fail jose.Error.ClaimRefused { claim: "iss", detail: "iss ${shown(iss)} isn't ${shown(want)}" } }
-    }
-    if policy.audience is .Value(want) {
-        let aud = c.get_view("aud") ?? fail jose.Error.ClaimRefused { claim: "aud", detail: "the token has no aud" }
-        if !jose.audience_has(aud, want)? { fail jose.Error.ClaimRefused { claim: "aud", detail: "aud doesn't name ${shown(want)}" } }
-    }
-}
-
-/// The largest leeway honored: a day.
-const MAX_LEEWAY_S: i64 = 86_400
-
-/// A NumericDate claim, rounded down to whole seconds, or `None` when absent. Anything other
-/// than a finite number fails.
-priv fn jose.numeric_date(c: std.json.Value, name: str) -> Option<i64> fails { jose.Error } {
-    let v = c.get_view(name) ?? return .None
-    if v.as_i64() is .Some(n) { return .Some(n) }
-    let f = v.as_f64() ?? fail jose.Error.ClaimRefused { claim: name.clone(), detail: "${name} must be a number" }
-    if !(f == f) || f > 9.0e15 || f < -9.0e15 { fail jose.Error.ClaimRefused { claim: name.clone(), detail: "${name} is out of range" } }
-    let whole = f.to_i64()
-    .Some(if whole.to_f64() > f { whole - 1 } else { whole })
-}
-
-/// Whether `aud` (a string, or an array of strings) contains `want`.
-priv fn jose.audience_has(aud: std.json.Value, want: str) -> bool fails { jose.Error } {
-    if aud.as_str() is .Some(s) { return s == want }
-    if !aud.is_array() { fail jose.Error.ClaimRefused { claim: "aud", detail: "aud must be a string or an array of strings" } }
-    let found = false
-    for i in 0..aud.len() {
-        let s = (aud.at_view(i) ?? std.json.Value.Null).as_str() ?? fail jose.Error.ClaimRefused { claim: "aud", detail: "aud must hold strings" }
-        if s == want { found = true }
-    }
-    found
+    let l = t.lower()
+    if l.starts_with("application/") { l[12..l.len()].clone() } else { l }
 }
 
 /// Whether `sig` is a valid `alg` signature over `input` under public material `m` (`fits`
