@@ -279,7 +279,56 @@ test "review: DER conversion refuses negative and non-minimal integers (I7)" {
     // SEQUENCE { INTEGER 0x80 (negative), INTEGER 1 }, and { INTEGER 00 01 (non-minimal), INTEGER 1 }.
     assert der_to_raw([0x30u8, 0x06, 0x02, 0x01, 0x80, 0x02, 0x01, 0x01], 32).is_none()
     assert der_to_raw([0x30u8, 0x07, 0x02, 0x02, 0x00, 0x01, 0x02, 0x01, 0x01], 32).is_none()
-    assert der_to_raw([0x30u8, 0x07, 0x02, 0x02, 0x00, 0x80, 0x02, 0x01, 0x01], 32).is_some()
+    assert der_to_raw([0x30u8, 0x07, 0x02, 0x02, 0x00, 0x80, 0x02, 0x01, 0x01], 32) == .Some(padded(0x80, 0x01, 32))
+}
+
+test "DER conversion refuses what isn't exactly SEQUENCE { INTEGER r, INTEGER s } of the curve's size" {
+    // Trailing bytes after the sequence, and inside it.
+    assert der_to_raw([0x30u8, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x01, 0x00], 32).is_none()
+    assert der_to_raw([0x30u8, 0x08, 0x02, 0x01, 0x05, 0x02, 0x01, 0x01, 0x05, 0x00], 32).is_none()
+    // One INTEGER only, a wrong tag, a length past the end, and a non-minimal long-form length.
+    assert der_to_raw([0x30u8, 0x03, 0x02, 0x01, 0x05], 32).is_none()
+    assert der_to_raw([0x31u8, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x01], 32).is_none()
+    assert der_to_raw([0x30u8, 0x06, 0x02, 0x01, 0x05, 0x02, 0x05, 0x01], 32).is_none()
+    assert der_to_raw([0x30u8, 0x81, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x01], 32).is_none()
+    // An empty INTEGER, and one longer than the curve's size.
+    assert der_to_raw([0x30u8, 0x05, 0x02, 0x00, 0x02, 0x01, 0x01], 32).is_none()
+    let long = std.bytes.Bytes.new()
+    long.push_bytes([0x30u8, 0x24, 0x02, 0x21])
+    for _ in 0..33 { long.push_byte(0x11) }
+    long.push_bytes([0x02u8, 0x01, 0x01])
+    assert der_to_raw(long.view_of(), 32).is_none()
+    // Short values are left-padded; zero is accepted.
+    assert der_to_raw([0x30u8, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x00], 32) == .Some(padded(0x05, 0x00, 32))
+}
+
+test "DER conversion round-trips pkg/tls's P-256 and P-384 signatures" {
+    for i in 0..16u8 {
+        let digest = std.crypto.sha256([i])
+        let d32 = [0u8; 32]
+        d32[31] = i + 1
+        let der = tls.ecdsa_p256_sign(d32, digest[0..32])
+        let raw = der_to_raw(der.view_of(), 32) ?? []
+        assert raw.len() == 64
+        assert raw_to_der(raw.view_of(), 32) == der
+        let d48 = [0u8; 48]
+        d48[47] = i + 1
+        let digest48 = std.crypto.sha384([i])
+        let der48 = tls.ecdsa_p384_sign(d48, digest48[0..48])
+        let raw48 = der_to_raw(der48.view_of(), 48) ?? []
+        assert raw48.len() == 96
+        assert raw_to_der(raw48.view_of(), 48) == der48
+    }
+}
+
+/// `r || s`, each one byte left-padded to `size`.
+priv fn padded(r: u8, s: u8, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 1..size { out.push(0) }
+    out.push(r)
+    for _ in 1..size { out.push(0) }
+    out.push(s)
+    out
 }
 
 test "review: RSA keys above 4096 bits are refused (I8), and a shared secret has no thumbprint (I10)" {

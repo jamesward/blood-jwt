@@ -263,7 +263,7 @@ Fixed in the commit after this review; each fix has a test named `review: ...` i
 | I4 | `typ` is compared with ASCII lowercasing only. |
 | I5 | Documented. |
 | I6 | Unchanged; both ranges are safe. |
-| I7 | `raw_to_der` and `der_to_raw` are private; `der_to_raw` refuses negative and non-minimal INTEGERs. |
+| I7 | `raw_to_der` and `der_to_raw` are private; `der_to_raw` refuses negative and non-minimal INTEGERs. Since Blood 0.0.26 it reads the signature with `pkg/tls`'s strict DER reader (`tls.DerReader`, `tls.der_uint`); `jose_tests.blood` checks the refusals and round-trips `pkg/tls`'s P-256 and P-384 signatures. |
 | I8 | RSA keys above 4096 bits are refused when read; the README matches. |
 | I9 | Unchanged: a JWK's `alg` already pins it. |
 | I10 | `thumbprint` fails for a shared secret. |
