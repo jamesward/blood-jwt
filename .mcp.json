@@ -6,7 +6,7 @@
     },
     "blood-skill": {
       "type": "http",
-      "url": "https://ghskills.jamesward.dev/anomalyco/blood/v0.0.25"
+      "url": "https://ghskills.jamesward.dev/anomalyco/blood/v0.0.26"
     }
   }
 }
