@@ -304,29 +304,27 @@ priv fn jose.der_integer(m: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// A DER ECDSA signature as `r || s`, each left-padded to `size` bytes, or `None` when it isn't
-/// one. Only reads what pkg/tls itself writes, so short lengths only; refuses negative and
-/// non-minimal INTEGERs.
+/// A DER ECDSA signature `SEQUENCE { INTEGER r, INTEGER s }` as `r || s`, each left-padded to
+/// `size` bytes, or `None` when it isn't one. pkg/tls's strict DER reader refuses negative and
+/// non-minimal INTEGERs and anything after the sequence.
 priv fn jose.der_to_raw(der: [u8], size: u64) -> Option<Vec<u8>> {
-    if der.len < 8 || der[0] != 0x30 || der[1].to_u64() != der.len - 2 { return .None }
-    let out = std.bytes.Bytes.new()
-    let at: u64 = 2
-    for _ in 0..2 {
-        if at + 2 > der.len || der[at] != 0x02 { return .None }
-        let len = der[at + 1].to_u64()
-        let start = at + 2
-        if len == 0 || start + len > der.len { return .None }
-        let v = der[start..start + len]
-        // Negative, or a leading zero that isn't needed for the sign.
-        if (v[0] & 0x80) != 0 { return .None }
-        if len > 1 && v[0] == 0 && (v[1] & 0x80) == 0 { return .None }
-        let skip: u64 = if v[0] == 0 { 1 } else { 0 }
-        let digits = len - skip
-        if digits > size { return .None }
-        for _ in digits..size { out.push_byte(0) }
-        out.push_bytes(v[skip..len])
-        at = start + len
+    if der.len > 0xffffffff { return .None }
+    let got = try {
+        let top = tls.DerReader.new(der)
+        let seq = top.expect(der, 0x30)?
+        top.finish()?
+        let inner = top.enter(seq)?
+        let r = tls.der_uint(der, inner.expect(der, 0x02)?)?
+        let s = tls.der_uint(der, inner.expect(der, 0x02)?)?
+        inner.finish()?
+        (r, s)
     }
-    if at != der.len { return .None }
+    let (r, s) = got.ok() ?? return .None
+    if r.len.to_u64() > size || s.len.to_u64() > size { return .None }
+    let out = std.bytes.Bytes.with_capacity(2 * size)
+    for part in [r, s] {
+        for _ in part.len.to_u64()..size { out.push_byte(0) }
+        out.push_bytes(der[part.off.to_u64()..part.off.to_u64() + part.len.to_u64()])
+    }
     .Some(std.bytes.Bytes.into_vec(move out))
 }

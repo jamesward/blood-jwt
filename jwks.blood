@@ -62,11 +62,8 @@ priv enum Plan {
 const MIN_REFRESH_FLOOR_S: u64 = 1
 const FIRST_LOAD_RETRY_S: u64 = 5
 
-/// `now - then`, or 0 when `then` is later.
-priv fn jose.since(now: u64, then: u64) -> u64 { if now > then { now - then } else { 0 } }
-
 /// `s` seconds in nanoseconds, saturating.
-priv fn jose.secs_ns(s: u64) -> u64 { if s > std.u64.MAX / 1_000_000_000 { std.u64.MAX } else { s * 1_000_000_000 } }
+priv fn jose.secs_ns(s: u64) -> u64 { std.u64.saturating_mul(s, 1_000_000_000) }
 
 /// The key set at `source.url`, cached for `max_age_s`. A `kid` it doesn't hold triggers a
 /// refetch (the issuer may have rotated its keys), at most once per `min_refresh_s`; only one
@@ -87,11 +84,11 @@ pub layer jose.KeySet.Remote(source: jose.JwksSource): jose.KeySet needs { std.s
             // worker's stamp can be later than `now`.
             let plan = std.sync.Shared.with_mutex(cache) { mut c =>
                 let now = std.sys.Clock.now()
-                let age = jose.since(now, c.fetched_ns)
+                let age = std.u64.saturating_sub(now, c.fetched_ns)
                 let stale = !c.loaded || age >= max_age
                 let unknown = !kid.is_empty() && !jose.holds_kid(c.keys, kid)
                 let interval = if c.loaded || !c.failed { min_refresh } else { first_retry }
-                let may = !c.fetching && (!c.tried || jose.since(now, c.tried_ns) >= interval)
+                let may = !c.fetching && (!c.tried || std.u64.saturating_sub(now, c.tried_ns) >= interval)
                 if (stale || unknown) && may {
                     c.fetching = true
                     c.tried = true
