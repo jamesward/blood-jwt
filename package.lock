@@ -63,8 +63,8 @@ Lock {
       url: "https://github.com/jamesward/blood-testcontainers"
       version: "0.1.0"
       ref: "refs/heads/main"
-      commit: "409cfb22c60e7c859cec38f207c6f75cfde9cc00"
-      hash: "blake3:f0f5bc217360236daed619d94dc795c1e9c626619a733710a77fc158b0646ed6"
+      commit: "a70ceda1af046ce29e5d7d3d9cf672ba2ec3f780"
+      hash: "blake3:782e53c66734bac118e98d78ce2e03ceaa3137dc4b3c2bf928021852a0bcca5f"
       deps: ["http", "tar"]
       test_only: true
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
