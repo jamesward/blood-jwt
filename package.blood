@@ -1,5 +1,5 @@
 Package {
-    toolchain: "0.0.26"
+    toolchain: "0.0.27"
     name: "jose"
     version: "0.1.0"
     deps: [
@@ -16,7 +16,7 @@ Package {
         }
     ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

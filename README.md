@@ -102,10 +102,15 @@ private parts.
 
 ```blood
 let source = jose.JwksSource { url: "https://issuer.example/.well-known/jwks.json" }
-provide { jose.KeySet.Remote(source) } {
+provide { tls.Unaudited, jose.KeySet.Remote(source) } {
     let verified = jose.verify_remote(token, policy, now_s)?
 }
 ```
+
+`jose.KeySet.Remote` needs a `tls.Tls` layer for HTTPS, such as `tls.Unaudited`, provided once at
+`main` or test scope. A package that provides one depends on `pkg/tls` itself:
+`Dep { name: "tls", source: .Blood, caps: [.Fs] }`. `jose.fetch_jwks` takes `http.Tls` as
+before: `provide { http.tls.Live, http.DnsLookup }` inside a `tls.Tls` provider.
 
 `jose.KeySet.Remote` fetches the set over HTTPS (redirects aren't followed, private addresses
 are refused) and caches it for `max_age_s` (an hour). A token naming a `kid` the set doesn't

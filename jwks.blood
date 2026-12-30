@@ -70,7 +70,7 @@ priv fn jose.secs_ns(s: u64) -> u64 { std.u64.saturating_mul(s, 1_000_000_000) }
 /// worker fetches at a time, and the others use the keys held meanwhile (or, before the first
 /// keys arrive, wait for them). When a refresh fails, or brings no keys, the keys held stay in
 /// use until `max_stale_s` after the last successful fetch.
-pub layer jose.KeySet.Remote(source: jose.JwksSource): jose.KeySet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+pub layer jose.KeySet.Remote(source: jose.JwksSource): jose.KeySet needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let cache: std.sync.Shared<std.sync.Mutex<JwksCache>> = std.sync.Shared.new_mutex<JwksCache>(JwksCache {})
 
     fn keys(kid: str) -> Vec<jose.Jwk> fails { jose.Error } {
@@ -113,7 +113,8 @@ pub layer jose.KeySet.Remote(source: jose.JwksSource): jose.KeySet needs { std.s
                     continue
                 },
                 .Fetch => {
-                    // TLS and name lookup are provided here: they can't be shared across workers.
+                    // `http.tls.Live` and name lookup are provided here: they can't be shared across
+                    // workers. `tls.Tls` comes from the caller, provided once around the layer.
                     let fetched = provide { http.tls.Live, http.DnsLookup } { try jose.fetch_jwks(source) }
                     let fresh: Option<Vec<jose.Jwk>> = match fetched {
                         // An empty set never replaces keys: it's more likely a broken issuer

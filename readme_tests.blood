@@ -34,7 +34,18 @@ test "readme: a remote key set source refuses a non-https URL" {
         let source = jose.JwksSource { url: "https://issuer.example/.well-known/jwks.json" }
         assert source.max_age_s == 3600
         assert source.min_refresh_s == 60
-        let plain = try { provide { http.tls.Live, http.DnsLookup } { jose.fetch_jwks(jose.JwksSource { url: "http://issuer.example/jwks" })? } }
+        let plain = try { provide { tls.Unaudited, http.tls.Live, http.DnsLookup } { jose.fetch_jwks(jose.JwksSource { url: "http://issuer.example/jwks" })? } }
         assert plain is .Err(jose.Error.Malformed { .. })
+        // The README's provide: a token the policy refuses is refused before any fetch.
+        let policy = jose.Policy { algs: [.ES256], issuer: .Any, audience: .Any }
+        let now_s: i64 = 1_900_000_000
+        let token = "eyJhbGciOiJub25lIn0.e30."
+        let refused = try {
+            provide { tls.Unaudited, jose.KeySet.Remote(source) } {
+                let verified = jose.verify_remote(token, policy, now_s)?
+                verified.claims.sub
+            }
+        }
+        assert refused is .Err(jose.Error.Token { .. })
     }
 }
