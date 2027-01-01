@@ -169,7 +169,11 @@ priv fn jose.Policy.validation(p: jose.Policy, now: i64) -> jwt.Validation {
         // Stricter than RFC 7519, which doesn't ask for it: a token issued in the future is refused.
         reject_future_iat: true,
         issuer: p.issuer.value(),
-        audience: p.audience.value(),
+        audience: match p.audience {
+            .Value(v) => .Contains(v.clone()),
+            // pkg/jwt's default, `.Absent`, refuses a token that carries any `aud`.
+            .Any => .Any,
+        },
         required_typ: if p.typ.is_empty() { .None } else { .Some(p.typ.clone()) },
         limits: p.limits(),
     }
