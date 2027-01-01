@@ -18,7 +18,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
 
       # Installs the toolchain the manifest pins (`toolchain:`).
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.29
 
       # Compiled code and test results from the default branch's last run, so a run compiles and tests
       # only what changed (a new Blood release runs everything).

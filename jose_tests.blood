@@ -141,6 +141,13 @@ test "claims: exp, nbf, iat, iss, aud and typ are checked" {
         assert err_of(try jose.verify(sign, keys, base, 999_899)).starts_with("Error.NotYetValid")
         assert err_of(try jose.verify(sign, keys, jose.Policy { issuer: .Value("https://other"), ..base.clone() }, now)) == "Error.InvalidIssuer"
         assert err_of(try jose.verify(sign, keys, jose.Policy { audience: .Value("nope"), ..base.clone() }, now)) == "Error.InvalidAudience"
+        // `.Any` accepts any `aud`, present or not (pkg/jwt's default refuses a present one).
+        assert err_of(try jose.verify(sign, keys, jose.Policy { audience: .Any, ..base.clone() }, now)) == "ok"
+        let no_aud = jose.sign("{\"iss\":\"https://as\",\"exp\":1000100}", k, .EdDSA, "at+jwt")?
+        assert err_of(try jose.verify(no_aud, keys, jose.Policy { audience: .Any, ..base.clone() }, now)) == "ok"
+        assert err_of(try jose.verify(no_aud, keys, base, now)).starts_with("Error.MissingClaim")
+        let empty_aud = jose.sign("{\"iss\":\"https://as\",\"aud\":[],\"exp\":1000100}", k, .EdDSA, "at+jwt")?
+        assert err_of(try jose.verify(empty_aud, keys, base, now)) == "Error.InvalidAudience"
         assert err_of(try jose.verify(sign, keys, jose.Policy { typ: "JWT", ..base.clone() }, now)) == "Error.InvalidType"
         assert err_of(try jose.verify_jws(sign, keys, jose.Policy { typ: "JWT", ..base.clone() })) == "Error.InvalidType"
         assert err_of(try jose.verify_jws(sign, keys, base)) == "ok"
