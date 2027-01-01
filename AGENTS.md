@@ -31,7 +31,7 @@ Follow the `zen-of-projects` Skill (its "Blood Projects" section); this file rec
 
 ## Exceptions
 
-- What stays on top of Blood's `pkg/jwt` (it reads tokens and checks headers and claims through `jwt.verify_with`), checked against Blood 0.0.29:
+- What stays on top of Blood's `pkg/jwt` (it reads tokens and checks headers and claims through `jwt.verify_with`), checked against Blood 0.0.30:
   - `jose.Alg`: `jwt.Algorithm` has only HS256/384/512 and EdDSA; RS*, PS* and ES* are here.
   - `jose.Jwk`, `jose.KeyMaterial` and JWK parsing, export and thumbprints: `pkg/jwt` has no JWK; `jwt.SigningKey`/`VerifyingKey` hold only HMAC and Ed25519 keys.
   - `jose.Policy`: issuer and audience are required choices (`jose.Expect`) and a future `iat` is always refused, where `jwt.Validation` makes `issuer` optional (`Option<str>`) and defaults `audience` to `AudiencePolicy.Absent` (which refuses any token carrying `aud`). It's turned into a `jwt.Validation`: `.Value(v)` to `.Contains(v)`, `.Any` to `AudiencePolicy.Any`. `jose.Expect` stays one type for both claims rather than `AudiencePolicy`, whose `.Absent` and `.RequireNonEmpty` nobody using this library has needed.
